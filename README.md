@@ -155,7 +155,7 @@ Vercel (frontend) ── HTTPS /api/* ── rewrite ─────────
 | Camino | Cuándo usarlo | Qué hace |
 | :--- | :--- | :--- |
 | **Manual** (Pasos 1–5) | Primera instalación, recuperación o depuración | Instala Docker, clona el repo, escribe `.env`, levanta contenedores, migra, siembra y verifica. |
-| **Automático** (sección GitHub Actions) | Día a día, staging y producción | GitHub Actions ejecuta `pytest`, entra por SSH, actualiza el código, reescribe `.env`, reconstruye, migra y comprueba `/health`. |
+| **Automático** (sección GitHub Actions) | Día a día, staging y producción | GitHub Actions ejecuta `pytest`, entra por SSH, actualiza el código, reescribe `.env`, reconstruye y comprueba `/health`; luego un workflow aparte aplica las migraciones. |
 
 ### Qué pieza hace qué (mapa exacto del repositorio)
 
@@ -168,7 +168,8 @@ Vercel (frontend) ── HTTPS /api/* ── rewrite ─────────
 | `seed.py` | Crea de forma idempotente `admin@gmail.com` y `guardia1@gmail.com` con hash **Flask-Bcrypt** (`$2b$...`). **No lo ejecuta el workflow**: se corre una vez a mano. |
 | `app/config/settings.py` | Lee `.env` con `python-dotenv` (`override=False`, las variables reales del contenedor mandan); normaliza `DATABASE_URL` a PyMySQL + `utf8mb4`; define `CORS_ORIGINS`, `APP_PORT`, `FLASK_DEBUG`, `SECRET_KEY`, `JWT_SECRET_KEY`, `MAIL_*`. |
 | `app/__init__.py` | Crea la app, registra blueprints `/api/*`, CORS, SocketIO, Flask-Migrate y la ruta **`GET /health`** que usa el healthcheck. |
-| `.github/workflows/deploy.yml` | Pipeline **Despliegue a AWS EC2**: job `tests` (puerta obligatoria) + job `deploy` (SSH a la instancia). |
+| `.github/workflows/deploy.yml` | Pipeline **Despliegue a AWS EC2**: job `tests` (puerta obligatoria) + job `deploy` (SSH a la instancia) + job `migraciones` (reutiliza el workflow de migraciones). |
+| `.github/workflows/migraciones.yml` | Pipeline **Migraciones de base de datos**: workflow reutilizable/manual que aplica `flask db upgrade` en un contenedor temporal del entorno. |
 | `.github/actions/pruebas-parklink/action.yml` | Acción compuesta reutilizada por `tests.yml` y `deploy.yml`: Python 3.12, dependencias, verificación de aislamiento de BD y `pytest -v`. |
 | `cargar-secrets.ps1` | Helper de Windows para crear/actualizar los **8 secrets** de cada GitHub Environment (`staging` y `production`). |
 
@@ -637,15 +638,23 @@ navegador deben ir a `https://parklink-app.vercel.app/api/...`, **nunca** a
 > 🔐 Cambia las contraseñas por defecto de `seed.py` (`AdminPassword123*`,
 > `VigilantePassword123*`) tras el primer acceso.
 
-### Despliegue automatizado con GitHub Actions (opcional)
+### Despliegue y migraciones automatizados con GitHub Actions (opcional)
 
-El workflow `.github/workflows/deploy.yml` automatiza los pasos anteriores por
-SSH. Es la vía recomendada para el día a día, pero **no sustituye** el primer
+El despliegue y las migraciones están **separados en dos workflows**, cada uno
+ejecutable por su cuenta:
+
+| Workflow | Archivo | Qué hace |
+| :--- | :--- | :--- |
+| **Despliegue a AWS EC2** | `.github/workflows/deploy.yml` | Pruebas + actualiza código, `.env`, imágenes y contenedores. Al final reutiliza el workflow de migraciones. |
+| **Migraciones de base de datos** | `.github/workflows/migraciones.yml` | Aplica `flask db upgrade` (Alembic) contra el MySQL del entorno. Se puede lanzar a mano o ser invocado por el despliegue. |
+
+Es la vía recomendada para el día a día, pero **no sustituye** el primer
 `seed.py` ni la creación inicial de los GitHub Environments.
 
-#### Cómo está construido el workflow
+#### Cómo están construidos los workflows
 
-- **Nombre:** `Despliegue a AWS EC2`.
+**`deploy.yml` — Despliegue a AWS EC2**
+
 - **Permisos:** `contents: read`.
 - **Concurrencia:** `deploy-<entorno>`, sin cancelar el despliegue en curso.
 - **Entorno resuelto una sola vez** en `env.DEPLOY_ENV`:
@@ -656,8 +665,27 @@ SSH. Es la vía recomendada para el día a día, pero **no sustituye** el primer
   `DATABASE_URL`**.
 - **Job `deploy`** (20 min): `needs: tests`, usa el GitHub Environment resuelto,
   hace checkout en el runner y ejecuta por SSH el script remoto.
+- **Job `migraciones`**: `needs: deploy`; llama a `migraciones.yml`
+  (`workflow_call`) con el mismo entorno. Si el despliegue falla, no migra.
 - **Resumen:** publica entorno, resultado de las pruebas, estado del job, commit
   y ref en el **GitHub Step Summary**.
+
+**`migraciones.yml` — Migraciones de base de datos**
+
+- **Disparadores:** `workflow_call` (lo invoca el despliegue) y
+  `workflow_dispatch` (manual, con elección de `staging`/`production`).
+- **Permisos:** `contents: read`.
+- **Concurrencia:** `migraciones-<entorno>`, sin cancelar la migración en curso.
+- **Job `migrar`** (20 min): declara `environment: <entorno>` para recibir sus
+  secrets, actualiza el código al commit del run, reconstruye la imagen con
+  caché y ejecuta `flask db upgrade` en un contenedor temporal
+  (`docker compose run --rm web`), sin reiniciar la app. Reintenta mientras
+  MySQL arranca y verifica que la base quedó en la revisión `head` de Alembic.
+- **Resumen:** publica entorno, resultado, commit y ref.
+
+> 💡 Si en `production` activaste **Required reviewers**, el job `migraciones`
+> puede pedir una **segunda aprobación**: declara el mismo environment que el
+> despliegue. Es el comportamiento esperado de GitHub, no un fallo del pipeline.
 
 **Disparadores reales:**
 
@@ -783,7 +811,8 @@ git commit -m "mi cambio"
 git push origin main
 ```
 
-El workflow corre `tests` y, si pasa, despliega en `staging` por SSH.
+El workflow corre `tests`, despliega en `staging` por SSH y, si el despliegue
+termina bien, ejecuta el job `migraciones`.
 
 **Producción (manual, camino garantizado):**
 
@@ -817,7 +846,28 @@ ssh -i "ruta\tu-llave.pem" ubuntu@3.138.221.70 \
 
 El commit que imprime `git rev-parse` debe coincidir con el `github.sha` del run.
 
-#### 4. Qué hace exactamente el job de despliegue en la EC2
+**Migraciones manuales (sin volver a desplegar):**
+
+Si una migración falló, si aplicaste una corrección solo en `migrations/` o si
+necesitas reintentar sobre una base existente, lanza el workflow de migraciones
+por separado:
+
+1. GitHub → **Actions → Migraciones de base de datos → Run workflow**.
+2. Rama: `main`; entorno: `staging` o `production`; **Run workflow**.
+3. O por CLI:
+
+   ```bash
+   gh workflow run migraciones.yml -f environment=staging --ref main
+   gh run list --workflow=migraciones.yml --limit 5
+   gh run watch
+   ```
+
+El workflow actualiza el código de la EC2 al commit del run, reconstruye la
+imagen con caché y aplica `flask db upgrade` en un contenedor temporal. No
+reinicia la app, así que el código nuevo no entra en servicio hasta el próximo
+despliegue.
+
+#### 4. Qué hacen exactamente los jobs en la EC2
 
 El runner de GitHub **no** construye la imagen: solo se conecta por SSH y ejecuta
 un script remoto (`set -euo pipefail`). En orden:
@@ -842,12 +892,29 @@ un script remoto (`set -euo pipefail`). En orden:
    `docker compose up -d --build --remove-orphans`. Antes de levantar, aborta si
    el puerto `${APP_PORT}` ya está publicado por otro contenedor (protege el
    caso staging/production en el mismo host).
-8. **Migra** con `docker compose exec -T web flask --app wsgi db upgrade`,
-   reintentando hasta 20 veces cada 3 s mientras MySQL arranca.
-9. **Verifica la BD** con un `SELECT 1` real.
-10. **Espera `/health`** hasta 30 intentos × 3 s (90 s). Si falla, imprime
-    `docker compose ps`, el healthcheck de Docker y los últimos 80 logs.
-11. **Publica el resumen** en GitHub Step Summary.
+8. **Verifica la BD** con un `SELECT 1` real.
+9. **Espera `/health`** hasta 30 intentos × 3 s (90 s). Si falla, imprime
+   `docker compose ps`, el healthcheck de Docker y los últimos 80 logs.
+10. **Publica el resumen** en GitHub Step Summary.
+
+> Las migraciones ya no forman parte de este job: las ejecuta el job
+> `migraciones` (workflow separado) cuando el despliegue termina bien.
+
+**Job `migraciones` (`migraciones.yml`):**
+
+1. Valida `DEPLOY_ENV` y los 4 secrets que usa: `EC2_HOST`, `EC2_USER`,
+   `EC2_SSH_KEY` y `DEPLOY_PATH`.
+2. Prepara la llave SSH igual que el deploy (`~/.ssh/ec2_deploy_key`, `600`).
+3. Actualiza el código al commit del run y reconstruye la imagen con
+   `docker compose build web` (usa la caché si no cambió nada).
+4. Deriva `DB_USER`, `DB_PASSWORD` y `DB_NAME` desde el `.env` de la EC2 y
+   exporta `COMPOSE_PROJECT_NAME=parklink-<entorno>`.
+5. Aplica `docker compose run --rm web flask --app wsgi db upgrade` en un
+   contenedor temporal, reintentando hasta 20 veces cada 3 s mientras MySQL
+   arranca. No reinicia la app ni publica su puerto.
+6. Ejecuta `flask db current` y falla si la base no quedó en la revisión
+   `(head)` de Alembic.
+7. Publica el resumen en GitHub Step Summary.
 
 > ⚠️ `git reset --hard` + `git clean -fd` descartan cualquier cambio hecho a mano
 > en la EC2. No edites código en el servidor: hazlo en una rama y despliega.
@@ -856,7 +923,7 @@ un script remoto (`set -euo pipefail`). En orden:
 > despliegue. Para cero downtime haría falta un balanceador o un despliegue
 > blue/green (no implementado).
 
-**Lo que el workflow NO hace:**
+**Lo que los workflows NO hacen:**
 
 - No ejecuta `seed.py` (hazlo una vez por base nueva).
 - No escribe `CORS_ORIGINS` ni `MAIL_*` en `.env`.
@@ -876,7 +943,7 @@ un script remoto (`set -euo pipefail`). En orden:
    crea; ver Paso 3).
 5. Existen los Environments `staging` y `production` con sus **8 secrets**.
 6. Ejecuta primero **staging** (`workflow_dispatch` o push a `main`) y revisa el
-   run en verde.
+   run en verde: deben pasar los jobs `tests`, `deploy` y `migraciones`.
 7. Verifica `curl http://3.138.221.70:8000/health`.
 8. Si la base es nueva, siembra **una vez**:
 
@@ -1039,7 +1106,7 @@ git push origin diego_DEV
 | `ERROR 2003 / Can't connect to MySQL server on 'db'` | MySQL aún no está listo o el host es incorrecto | Espera el healthcheck y reintenta las migraciones; el host debe ser `db`. |
 | `curl /health` no responde | Contenedor caído o puerto mal mapeado | `docker ps -a` y `docker compose logs -f web`. |
 | Error de conexión a MySQL | Credenciales/host de `DATABASE_URL` | El host debe ser `db` y coincidir con `DB_USER`/`DB_PASSWORD`/`DB_NAME`. |
-| Migraciones no aplican | MySQL aún arrancando | Reintenta `docker compose exec web flask --app wsgi db upgrade`. |
+| Migraciones no aplican | MySQL aún arrancando o commit sin desplegar | Relanza **Actions → Migraciones de base de datos** (`gh workflow run migraciones.yml -f environment=<entorno>`) o reintenta `docker compose run --rm web flask --app wsgi db upgrade`. |
 | `El puerto ya está en uso` | Otro entorno usa el mismo `APP_PORT` | Asigna un `APP_PORT` distinto por entorno. |
 | Error de CORS desde el navegador | Origen no listado | Agrega el dominio a `CORS_ORIGINS` (o usa el proxy de Vercel). |
 | `Permission denied` con Docker | Usuario sin grupo `docker` | `sudo usermod -aG docker $USER` y `newgrp docker`. |
