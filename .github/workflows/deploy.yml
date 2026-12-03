@@ -11,6 +11,12 @@ name: Despliegue a AWS EC2
 # El job "tests" se ejecuta SIEMPRE antes de tocar el servidor: el job "deploy"
 # depende de él (needs: tests), así que una prueba fallida deja el despliegue en
 # "skipped" y el workflow en rojo sin reiniciar staging ni production.
+#
+# Las migraciones viven en un workflow aparte (.github/workflows/migraciones.yml)
+# y este archivo lo reutiliza (workflow_call) como job "migraciones" después de
+# que el despliegue termina bien. Así se pueden ejecutar por separado:
+#   - desplegar sin migrar:  Actions -> Despliegue a AWS EC2
+#   - migrar sin desplegar:  Actions -> Migraciones de base de datos
 on:
   push:
     branches: [main]
@@ -232,29 +238,15 @@ jobs:
 
           $COMPOSE up -d --build --remove-orphans
 
-          # 5) Aplicar migraciones (idempotente) contra MySQL del entorno.
-          #    Se reintenta mientras el contenedor de BD termina de arrancar.
-          migrado=0
-          for intento in $(seq 1 20); do
-            if $COMPOSE exec -T web flask --app wsgi db upgrade; then
-              migrado=1
-              break
-            fi
-            echo "MySQL aun no acepta conexiones (intento ${intento}/20)..."
-            sleep 3
-          done
-          if [ "$migrado" -ne 1 ]; then
-            echo "::error::No se pudieron aplicar las migraciones en $DEPLOY_ENV."
-            $COMPOSE logs --tail=80 db || true
-            exit 1
-          fi
-
-          # 6) Comprobar conexion real a la base de datos (SELECT 1).
+          # 5) Comprobar conexion real a la base de datos (SELECT 1).
+          #    Las migraciones NO se aplican aqui: las ejecuta el workflow
+          #    "Migraciones de base de datos", que este pipeline reutiliza en el
+          #    job "migraciones" cuando el despliegue termina correctamente.
           $COMPOSE exec -T web python -c \
             "from sqlalchemy import text; from app import create_app; from app.database.database import db; app = create_app(); ctx = app.app_context(); ctx.push(); print('DB OK:', db.session.execute(text('SELECT 1')).scalar()); ctx.pop()"
           $COMPOSE ps
 
-          # 7) Verificar que el contenedor responde (usa APP_PORT del .env)
+          # 6) Verificar que el contenedor responde (usa APP_PORT del .env)
 
           # La primera vez hay que descargar la imagen base y compilar
           # dependencias: 30 intentos x 3 s = hasta 90 s.
@@ -302,3 +294,22 @@ jobs:
           echo "- Resultado: \`${{ job.status }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Commit: \`${{ github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Ref: \`${{ github.ref_name }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Migraciones: ver el job \`Migraciones de base de datos\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── 3. Migraciones (workflow separado) ────────────────────────────────────
+  # Reutiliza .github/workflows/migraciones.yml. Solo se ejecuta si el job
+  # "deploy" terminó bien (needs), de modo que una migración nunca corre sobre
+  # un despliegue fallido. El mismo workflow también se puede lanzar a mano
+  # desde Actions -> "Migraciones de base de datos".
+  migraciones:
+    name: Migraciones de base de datos
+    needs: deploy
+    # Misma condición que el despliegue real: un push de tag no despliega, así
+    # que tampoco debe migrar.
+    if: ${{ !(github.ref_type == 'tag' && github.event_name == 'push') }}
+    uses: ./.github/workflows/migraciones.yml
+    with:
+      environment: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.environment || (github.ref_type == 'tag' && 'production' || 'staging') }}
+    # Los secrets del entorno se resuelven en el job del workflow reutilizado
+    # (allí se declara `environment:`); inherit los pasa al workflow llamado.
+    secrets: inherit
