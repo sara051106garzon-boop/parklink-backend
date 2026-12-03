@@ -214,3 +214,5 @@ ese caso se corrige el código de la app, no la prueba.
   la suite falla a propósito para evitar errores de tipeo.
 - Ninguna prueba toca MySQL: la app se construye pero nunca se ejecuta una
   consulta real. Las end-to-end usan SQLite en memoria.
+- El pipeline de CI ejecuta `pytest` antes de desplegar y bloquea el deploy si
+  alguna prueba falla.
