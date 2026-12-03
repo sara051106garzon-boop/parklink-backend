@@ -5,8 +5,9 @@ name: Despliegue a AWS EC2
 #   - tag "v*"       -> Environment "production"
 #   - workflow_dispatch -> el entorno elegido en inputs.environment
 #
-# Al publicar un tag, GitHub también dispara el evento de push a "main"; el
-# job de staging se omite en ese caso para desplegar solo producción.
+# Un push de tag ("v*") despliega y migra production; un push a "main" despliega
+# y migra staging. Si se suben juntos (git push origin main --tags) GitHub lanza
+# dos ejecuciones del workflow, una por entorno.
 #
 # El job "tests" se ejecuta SIEMPRE antes de tocar el servidor: el job "deploy"
 # depende de él (needs: tests), así que una prueba fallida deja el despliegue en
@@ -90,12 +91,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Conectar por SSH y desplegar
-        # En un push de tag solo se despliega producción: el evento de push a
-        # "main" que GitHub dispara junto al tag se salta.
-        #   push de tag      -> ref_type=tag  e input=''  -> NO se salta  ✅
-        #   push a main      -> ref_type=branch,input=''  -> sigue
-        #   manual en main   -> input no vacío            -> sigue
-        if: ${{ !(github.ref_type == 'tag' && github.event_name == 'push') }}
+        # Se ejecuta siempre que el job "deploy" corra:
+        #   push a main (branch) -> staging
+        #   push de tag (tag)    -> production
+        #   manual desde main    -> entorno elegido en el input
         # Bash: así un comando con error detiene el despliegue (set -euo pipefail).
         shell: bash
         env:
@@ -304,9 +303,8 @@ jobs:
   migraciones:
     name: Migraciones de base de datos
     needs: deploy
-    # Misma condición que el despliegue real: un push de tag no despliega, así
-    # que tampoco debe migrar.
-    if: ${{ !(github.ref_type == 'tag' && github.event_name == 'push') }}
+    # Se ejecuta cada vez que el despliegue terminó bien, incluido el push de un
+    # tag (production). Si el job "deploy" se salta, este job también se salta.
     uses: ./.github/workflows/migraciones.yml
     with:
       environment: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.environment || (github.ref_type == 'tag' && 'production' || 'staging') }}
