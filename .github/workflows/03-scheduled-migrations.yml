@@ -393,7 +393,8 @@ jobs:
           BACKUP_DIR="$DEPLOY_BASE/backups"
           mkdir -p "$BACKUP_DIR"
           # Conserva los 10 backups más recientes y elimina los demás.
-          ls -1t "${BACKUP_DIR}"/parklink_*.sql.gz 2>/dev/null | tail -n +11 | xargs -r rm -f --
+          # Si aún no hay backups, `ls` devuelve 2; no debe romper el job.
+          ls -1t "${BACKUP_DIR}"/parklink_*.sql.gz 2>/dev/null | tail -n +11 | xargs -r rm -f -- || true
           echo "Backups locales actuales:"
           ls -lh "${BACKUP_DIR}" 2>/dev/null || true
           REMOTE
