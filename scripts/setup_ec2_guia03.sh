@@ -5,7 +5,8 @@
 # Prepara una instancia Ubuntu para los workflows "Deploy App" y
 # "03 - Scheduled Migrations" (Guía 03 / systemd):
 #
-#   1. Instala mysql-client, curl, gzip, rsync, python3-venv y pip.
+#   1. Instala mysql-client, curl, gzip, rsync, python3-venv, pip y las
+#      librerías de desarrollo de MySQL (pkg-config, default-libmysqlclient-dev).
 #   2. Crea ${BASE}/{app,venv,backups} con dueño del usuario de despliegue.
 #   3. Crea el venv si no existe.
 #   4. Configura /etc/sudoers.d/flaskapp-migrations con NOPASSWD para:
@@ -82,9 +83,13 @@ install_packages() {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
   # mysql-client puede no existir como paquete en algunas versiones de Ubuntu.
+  # pkg-config + default-libmysqlclient-dev son necesarios para compilar
+  # mysqlclient durante `pip install -r requirements.txt` en el deploy.
   apt-get install -y mysql-client curl gzip rsync python3 python3-venv python3-pip \
-    || apt-get install -y default-mysql-client curl gzip rsync python3 python3-venv python3-pip
-  ok "mysql-client, curl, gzip, rsync, python3-venv y pip instalados"
+    build-essential pkg-config default-libmysqlclient-dev \
+    || apt-get install -y default-mysql-client curl gzip rsync python3 python3-venv python3-pip \
+      build-essential pkg-config libmysqlclient-dev
+  ok "mysql-client, curl, gzip, rsync, python3-venv, pip y libs de mysqlclient instalados"
 }
 
 # -----------------------------------------------------------------------------

@@ -810,7 +810,9 @@ sudo bash scripts/setup_ec2_guia03.sh
 
 El script es **idempotente**:
 
-- Instala `mysql-client`, `curl`, `gzip`, `rsync` y `python3-venv`.
+- Instala `mysql-client`, `curl`, `gzip`, `rsync`, `python3-venv`, `pip`,
+  `pkg-config` y `default-libmysqlclient-dev` (necesarios para compilar
+  `mysqlclient`).
 - Crea `/opt/flaskapp/{app,venv,backups}` con dueño `$SUDO_USER`.
 - Crea el venv si no existe.
 - Escribe `/etc/sudoers.d/flaskapp-migrations` con `NOPASSWD` para
@@ -822,6 +824,71 @@ El script es **idempotente**:
 
 Opciones: `--base <ruta>`, `--service <nombre>`, `--user <usuario>`,
 `--check`. Por defecto usa `/opt/flaskapp`, `flaskapp` y `$SUDO_USER`.
+
+**Ejemplo de `.env`** (`/opt/flaskapp/.env`, permisos `600`):
+
+```dotenv
+FLASK_APP=wsgi.py
+FLASK_DEBUG=0
+APP_PORT=5000
+SECRET_KEY=<aleatoria>
+JWT_SECRET_KEY=<aleatoria>
+DATABASE_URL=mysql+pymysql://parklink:<clave>@127.0.0.1:3306/parklink_staging?charset=utf8mb4
+CORS_ORIGINS=https://parklink-app.vercel.app,http://localhost:5173
+```
+
+**Ejemplo de unidad systemd** (`/etc/systemd/system/flaskapp.service`):
+
+```ini
+[Unit]
+Description=ParkLink Flask (Gunicorn)
+After=network.target mysql.service
+
+[Service]
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/flaskapp/app
+EnvironmentFile=/opt/flaskapp/.env
+ExecStart=/opt/flaskapp/venv/bin/gunicorn --worker-class gthread --threads 8 --workers 1 --bind 127.0.0.1:5000 wsgi:app
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Ajusta `--workers`/`--threads` según la RAM de la instancia (1 worker y 8
+threads es suficiente para una instancia de ~1 GB).
+
+**Ejemplo de Nginx** (`/etc/nginx/sites-available/flaskapp`):
+
+```nginx
+server {
+    listen 80 default_server;
+    server_name _;
+
+    location / {
+        proxy_pass http://127.0.0.1:5000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+```
+
+Habilítalos una sola vez:
+
+```bash
+sudo ln -sf /etc/nginx/sites-available/flaskapp /etc/nginx/sites-enabled/flaskapp
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo nginx -t && sudo systemctl reload nginx
+sudo systemctl daemon-reload && sudo systemctl enable --now flaskapp
+sudo bash scripts/setup_ec2_guia03.sh --check
+```
 
 #### 3. Ejecutar el despliegue
 

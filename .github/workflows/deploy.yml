@@ -108,8 +108,8 @@ jobs:
           ssh_parklink "$SSH_TARGET" "DEPLOY_BASE=$(printf %q "$DEPLOY_BASE") bash -s" <<'REMOTE'
           set -euo pipefail
           DEPLOY_BASE="${DEPLOY_BASE:-/opt/flaskapp}"
-          "$DEPLOY_BASE/venv/bin/pip" install --upgrade pip
-          "$DEPLOY_BASE/venv/bin/pip" install -r "$DEPLOY_BASE/app/requirements.txt"
+          "$DEPLOY_BASE/venv/bin/pip" install --no-cache-dir --upgrade pip
+          "$DEPLOY_BASE/venv/bin/pip" install --no-cache-dir -r "$DEPLOY_BASE/app/requirements.txt"
           REMOTE
 
       - name: "4 · Reiniciar flaskapp"
