@@ -710,29 +710,40 @@ Los secrets del proyecto son **por entorno**, no del repositorio:
 4. No hace falta configurar nada más: el job `deploy` declara
    `environment: <entorno>` y recibe sus secrets.
 
-#### 2. Configurar los 8 secrets
+#### 2. Configurar los secrets
 
-| Secret | staging | production | Cómo obtenerlo |
-| :--- | :--- | :--- | :--- |
-| `EC2_HOST` | `3.138.221.70` | `3.138.221.70` | Elastic IP de la instancia. |
-| `EC2_USER` | `ubuntu` | `ubuntu` | Usuario de la AMI Ubuntu. |
-| `EC2_SSH_KEY` | Contenido del `.pem` | Contenido del `.pem` | El archivo completo, con `-----BEGIN ...-----` y `-----END ...-----`. |
-| `APP_PORT` | `8000` | `8001` | Puerto público del host. |
-| `DATABASE_URL` | `mysql+pymysql://parklink:<clave>@db:3306/parklink_staging` | `mysql+pymysql://parklink:<clave>@db:3306/parklink_production` | Host `db`, puerto `3306`, base por entorno. |
-| `SECRET_KEY` | Aleatoria | Aleatoria | `python -c "import secrets; print(secrets.token_urlsafe(48))"`. |
-| `JWT_SECRET_KEY` | Aleatoria | Aleatoria | Igual, **distinta** de `SECRET_KEY`. |
-| `DEPLOY_PATH` | `/home/ubuntu/parklink-staging` | `/home/ubuntu/parklink-production` | Carpeta del repo en la EC2. |
+`staging` y `production` corren en **instancias EC2 separadas**, así que ambas
+usan la misma ruta base `/opt/flaskapp` sin pisarse:
 
-> Los 8 son obligatorios: el workflow valida uno por uno y falla con
-> `::error::Falta el secret <NOMBRE> en el entorno '<entorno>'` si falta alguno.
-> `EC2_SSH_KEY` debe ser la llave privada completa; si copias solo el cuerpo
-> (sin las líneas `BEGIN/END`), SSH falla con `Permission denied (publickey)`.
+| Entorno | Instancia | Llave SSH local |
+| :--- | :--- | :--- |
+| `staging` | `18.227.214.197` | `%USERPROFILE%\.ssh\ec2_github_actions_staging` |
+| `production` | `3.138.221.70` | `%USERPROFILE%\.ssh\ec2_github_actions_prod` |
+
+Cada environment necesita estos secrets:
+
+| Secret | Obligatorio | Descripción |
+| :--- | :--- | :--- |
+| `EC2_HOST` | Sí | IP/DNS de la instancia del entorno. |
+| `EC2_USER` | Sí | Usuario SSH (`ubuntu`). |
+| `EC2_SSH_KEY` | Sí | Llave privada completa (`BEGIN/END`). |
+| `EC2_KNOWN_HOSTS` | Sí | Salida de `ssh-keyscan -H <EC2_HOST>` (host pinning). |
+| `DEPLOY_PATH` | No | Ruta base en la EC2; por defecto `/opt/flaskapp`. |
+| `BACKUP_S3_BUCKET` | No | Bucket S3 para los backups de migraciones. |
+| `SLACK_WEBHOOK_URL` | No | Webhook para notificar resultados de migración. |
+
+> El esquema anterior basado en Docker ya no se usa: `APP_PORT`,
+> `DATABASE_URL`, `SECRET_KEY` y `JWT_SECRET_KEY` **no** son secrets de GitHub.
+> Ahora viven en `/opt/flaskapp/.env` dentro de cada EC2, y systemd carga ese
+> archivo. Los workflows solo necesitan `DEPLOY_PATH` para resolver la ruta base.
 
 **Opción A — helper automático (Windows):**
 
-`cargar-secrets.ps1` lee la llave del disco, genera las claves aleatorias y define
-los 8 secrets en cada entorno. Requisitos: `gh` autenticado y la llave en
-`%USERPROFILE%\parklink-key.pem` (o pasarla con `-KeyPath`).
+`cargar-secrets.ps1` define `EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY`,
+`EC2_KNOWN_HOSTS` y `DEPLOY_PATH` en cada entorno; opcionalmente
+`BACKUP_S3_BUCKET` y `SLACK_WEBHOOK_URL`. Lee cada llave del disco, genera
+`EC2_KNOWN_HOSTS` con `ssh-keyscan` y nunca imprime valores secretos.
+Requisitos: `gh` autenticado y OpenSSH (`ssh-keyscan`) disponible.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\cargar-secrets.ps1
@@ -741,56 +752,76 @@ powershell -ExecutionPolicy Bypass -File .\cargar-secrets.ps1
 Ejemplos con parámetros:
 
 ```powershell
+# Ambos entornos con las IP/llaves por defecto
+powershell -ExecutionPolicy Bypass -File .\cargar-secrets.ps1
+
 # Solo staging
 powershell -ExecutionPolicy Bypass -File .\cargar-secrets.ps1 -Entornos staging
 
-# Otra ruta de llave / otro repo
+# Otra IP o ruta de llave
 powershell -ExecutionPolicy Bypass -File .\cargar-secrets.ps1 `
-  -KeyPath "D:\keys\parklink-key.pem" `
-  -Repo "sara051106garzon-boop/parklink-backend"
+  -StagingHost "18.227.214.197" `
+  -StagingKeyPath "D:\keys\staging.pem"
 
-# Rotar SECRET_KEY, JWT_SECRET_KEY y la clave de MySQL (ver advertencia más abajo)
-powershell -ExecutionPolicy Bypass -File .\cargar-secrets.ps1 -RotarClaves
+# Con backup en S3, notificaciones Slack y limpieza del esquema Docker anterior
+powershell -ExecutionPolicy Bypass -File .\cargar-secrets.ps1 `
+  -BackupS3Bucket "mi-bucket-backups" `
+  -SlackWebhookUrl "https://hooks.slack.com/services/XXX/YYY/ZZZ" `
+  -LimpiarObsoletos
 ```
 
 Qué hace el script, en orden:
 
-1. Localiza `gh.exe` (ruta por defecto o `PATH`) y valida que `ssh-keygen` pueda
-   leer la llave.
-2. Reutiliza valores de `%USERPROFILE%\.parklink\secrets-<entorno>.env` si
-   existen (es idempotente); si no, genera `SECRET_KEY`/`JWT_SECRET_KEY` (base64
-   de 48 bytes) y una clave MySQL alfanumérica de 32 caracteres.
-3. Construye `DATABASE_URL` con host `db:3306` y base `parklink_<entorno>`.
-4. Define los 7 secrets de texto y sube `EC2_SSH_KEY` por **stdin** (nunca aparece
-   en la línea de comandos).
-5. Guarda el respaldo local con ACL restringida y ejecuta
+1. Localiza `gh.exe` y valida que `ssh-keygen` pueda leer cada llave privada.
+2. Genera `EC2_KNOWN_HOSTS` con `ssh-keyscan -H <EC2_HOST>`.
+3. Define `EC2_HOST`, `EC2_USER`, `DEPLOY_PATH` y `EC2_KNOWN_HOSTS`; sube
+   `EC2_SSH_KEY` por **stdin** (nunca aparece en la línea de comandos).
+4. Define `BACKUP_S3_BUCKET`/`SLACK_WEBHOOK_URL` solo si se pasan; con
+   `-LimpiarObsoletos` borra `APP_PORT` y `DATABASE_URL` del esquema Docker.
+5. Guarda un respaldo local **sin secretos** en
+   `%USERPROFILE%\.parklink\secrets-<entorno>.env` y muestra
    `gh secret list --env <entorno>` para verificar.
-
-> ⚠️ **Rotar claves con una base de datos existente.** MySQL solo aplica
-> `MYSQL_PASSWORD` al inicializar el volumen. Si cambias la clave de
-> `DATABASE_URL` con `-RotarClaves`, el contenedor `db` conserva la anterior y la
-> app falla con `Access denied`. Opciones: no rotar la clave de BD, cambiarla
-> dentro de MySQL con `ALTER USER`, o recrear el volumen con
-> `docker compose down -v` (**borra los datos**; luego migra y siembra de nuevo).
 
 **Opción B — `gh secret set` manual:**
 
 ```powershell
-# Repite con --env production
-gh secret set EC2_HOST    --env staging --body "3.138.221.70"
+# Repite el bloque cambiando IP, llave y --env para production
+$host = "18.227.214.197"
+gh secret set EC2_HOST    --env staging --body $host
 gh secret set EC2_USER    --env staging --body "ubuntu"
-gh secret set APP_PORT    --env staging --body "8000"
-gh secret set DEPLOY_PATH --env staging --body "/home/ubuntu/parklink-staging"
-gh secret set DATABASE_URL --env staging --body "mysql+pymysql://parklink:CLAVE@db:3306/parklink_staging"
-gh secret set SECRET_KEY     --env staging --body (python -c "import secrets; print(secrets.token_urlsafe(48))")
-gh secret set JWT_SECRET_KEY --env staging --body (python -c "import secrets; print(secrets.token_urlsafe(48))")
+gh secret set DEPLOY_PATH --env staging --body "/opt/flaskapp"
+ssh-keyscan -H $host | gh secret set EC2_KNOWN_HOSTS --env staging
 
 # La llave privada se envía por stdin para no dejarla en el historial
-Get-Content -Raw "$env:USERPROFILE\parklink-key.pem" |
+Get-Content -Raw "$env:USERPROFILE\.ssh\ec2_github_actions_staging" |
   gh secret set EC2_SSH_KEY --env staging
 
 gh secret list --env staging
 ```
+
+#### 2.1 Aprovisionar la EC2 (Guía 03)
+
+En cada instancia, una sola vez:
+
+```bash
+# Copia el script o clona el repo y ejecútalo con sudo
+sudo bash scripts/setup_ec2_guia03.sh
+```
+
+El script es **idempotente**:
+
+- Instala `mysql-client`, `curl`, `gzip`, `rsync` y `python3-venv`.
+- Crea `/opt/flaskapp/{app,venv,backups}` con dueño `$SUDO_USER`.
+- Crea el venv si no existe.
+- Escribe `/etc/sudoers.d/flaskapp-migrations` con `NOPASSWD` para
+  `/usr/bin/systemctl stop|start|restart flaskapp` y
+  `/usr/bin/cat /opt/flaskapp/.env`.
+- Verifica `/opt/flaskapp/.env`, la unidad `flaskapp.service` y Nginx, y lista
+  lo que falte. Para revisar sin instalar:
+  `sudo bash scripts/setup_ec2_guia03.sh --check`.
+
+Opciones: `--base <ruta>`, `--service <nombre>`, `--user <usuario>`,
+`--check`. Por defecto usa `/opt/flaskapp`, `flaskapp` y `$SUDO_USER`.
 
 #### 3. Ejecutar el despliegue
 
@@ -881,13 +912,15 @@ el backup y deja el job en rojo.
 
 - No ejecutan `seed.py` (hazlo una vez por base nueva).
 - No escriben `.env` (créalo en `/opt/flaskapp/.env`).
-- No configuran Nginx, systemd ni TLS; se asume la Guía 03.
+- No configuran Nginx, systemd ni TLS; usa `scripts/setup_ec2_guia03.sh` y la
+  Guía 03 para dejarlos listos.
 - No ejecutan migraciones desde `deploy.yml`.
 
 #### 5. Primer despliegue automatizado: checklist
 
 1. La EC2 está **Running** y el Security Group permite `22` desde GitHub.
-2. Existen `/opt/flaskapp/app`, `/opt/flaskapp/venv` y `/opt/flaskapp/.env`.
+2. Ejecutaste `sudo bash scripts/setup_ec2_guia03.sh` y existen
+   `/opt/flaskapp/app`, `/opt/flaskapp/venv` y `/opt/flaskapp/.env`.
 3. Existe la unidad `flaskapp.service` y Nginx proxya `/health` y `/api/*`.
 4. `sudo -n /usr/bin/systemctl status flaskapp` funciona sin pedir contraseña
    para el usuario `EC2_USER`.
@@ -1052,7 +1085,8 @@ git push origin diego_DEV
 | El job `deploy` aparece como *skipped* | El job `tests` falló o hay un revisor pendiente | Corrige las pruebas; si production tiene *Required reviewers*, apruébalo en el run. |
 | Un tag `v*` no despliega producción | Condición `if` del paso SSH en `deploy.yml` | Usa `workflow_dispatch` con `environment: production` (ver nota²). |
 | `docker compose` crea `parklink-local-*` o una base vacía | Falta exportar `PARKLINK_ENV`/`COMPOSE_PROJECT_NAME` en la sesión manual | `export PARKLINK_ENV=production COMPOSE_PROJECT_NAME=parklink-production` antes de cualquier `docker compose`. |
-| `Access denied` tras `cargar-secrets.ps1 -RotarClaves` | El volumen MySQL conserva la clave anterior | Restaura la clave anterior, cámbiala con `ALTER USER` o recrea el volumen con `docker compose down -v` (⚠️ borra datos). |
+| `Access denied` en migraciones | Credenciales de `/opt/flaskapp/.env` no coinciden con la BD | Corrige `DATABASE_URL`/`MYSQL_*` en `/opt/flaskapp/.env` (permisos `600`) y revalida con `sudo bash scripts/setup_ec2_guia03.sh --check`. |
+| El deploy falla con `no existe /opt/flaskapp/.env` o `Unit flaskapp.service not found` | La EC2 no está aprovisionada | Ejecuta `sudo bash scripts/setup_ec2_guia03.sh` y completa `.env`, `flaskapp.service` y Nginx (sección 2.1). |
 | `/health` no responde tras 90 s | Primer build lento, MySQL/migraciones fallando o puerto ocupado | Revisa `docker compose ps` y `docker compose logs --tail=100`; el workflow los imprime al fallar. |
 | `no space left on device` | Imágenes/caché de build o volumen lleno | `docker system df`, `docker image prune -f`, `docker builder prune -f`; amplía el EBS si persiste. |
 | Cambios manuales en la EC2 desaparecen | El workflow hace `git reset --hard` + `git clean -fd` | No edites en el servidor; haz commit/PR y vuelve a desplegar. |

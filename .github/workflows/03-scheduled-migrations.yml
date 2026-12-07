@@ -48,6 +48,9 @@ jobs:
       DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
       ALLOW_CONTRACT: ${{ github.event_name == 'schedule' && 'false' || inputs.allow_contract }}
       ENV_NAME: ${{ inputs.environment || 'production' }}
+      # Ruta base en la EC2. Se puede sobreescribir por environment con una
+      # variable/secret DEPLOY_PATH; por defecto /opt/flaskapp.
+      DEPLOY_BASE: ${{ vars.DEPLOY_PATH || secrets.DEPLOY_PATH || '/opt/flaskapp' }}
     steps:
       - name: "0 · Preparar conexión SSH"
         shell: bash
@@ -79,26 +82,27 @@ jobs:
           # shellcheck disable=SC2086
           set -euo pipefail
           ssh_parklink "$SSH_TARGET" \
-            "TARGET_REVISION=$(printf %q "$TARGET_REVISION") DRY_RUN=$(printf %q "$DRY_RUN") ALLOW_CONTRACT=$(printf %q "$ALLOW_CONTRACT") bash -s" <<'REMOTE' | tee /tmp/migration_check.txt
+            "DEPLOY_BASE=$(printf %q "$DEPLOY_BASE") TARGET_REVISION=$(printf %q "$TARGET_REVISION") DRY_RUN=$(printf %q "$DRY_RUN") ALLOW_CONTRACT=$(printf %q "$ALLOW_CONTRACT") bash -s" <<'REMOTE' | tee /tmp/migration_check.txt
           set -euo pipefail
-          if [ ! -f /opt/flaskapp/.env ]; then
-            echo "ERROR: no existe /opt/flaskapp/.env"
+          DEPLOY_BASE="${DEPLOY_BASE:-/opt/flaskapp}"
+          if [ ! -f "$DEPLOY_BASE/.env" ]; then
+            echo "ERROR: no existe $DEPLOY_BASE/.env"
             exit 1
           fi
-          if [ ! -d /opt/flaskapp/app ]; then
-            echo "ERROR: no existe /opt/flaskapp/app"
+          if [ ! -d "$DEPLOY_BASE/app" ]; then
+            echo "ERROR: no existe $DEPLOY_BASE/app"
             exit 1
           fi
-          FLASK_BIN="/opt/flaskapp/venv/bin/flask"
+          FLASK_BIN="$DEPLOY_BASE/venv/bin/flask"
           if [ ! -x "$FLASK_BIN" ]; then
             echo "ERROR: no existe el ejecutable $FLASK_BIN"
             exit 1
           fi
 
-          cd /opt/flaskapp/app
+          cd "$DEPLOY_BASE/app"
           set -a
           # shellcheck disable=SC1091
-          source /opt/flaskapp/.env
+          source "$DEPLOY_BASE/.env"
           set +a
           export FLASK_APP="${FLASK_APP:-wsgi.py}"
 
@@ -179,19 +183,20 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           set -euo pipefail
-          BACKUP_FILE=$(ssh_parklink "$SSH_TARGET" "BACKUP_S3_BUCKET=$(printf %q "${BACKUP_S3_BUCKET}") bash -s" <<'REMOTE'
+          BACKUP_FILE=$(ssh_parklink "$SSH_TARGET" "DEPLOY_BASE=$(printf %q "$DEPLOY_BASE") BACKUP_S3_BUCKET=$(printf %q "${BACKUP_S3_BUCKET}") bash -s" <<'REMOTE'
           set -euo pipefail
-          if [ ! -f /opt/flaskapp/.env ]; then
-            echo "ERROR: no existe /opt/flaskapp/.env" >&2
+          DEPLOY_BASE="${DEPLOY_BASE:-/opt/flaskapp}"
+          if [ ! -f "$DEPLOY_BASE/.env" ]; then
+            echo "ERROR: no existe $DEPLOY_BASE/.env" >&2
             exit 1
           fi
           set -a
           # shellcheck disable=SC1091
-          source /opt/flaskapp/.env
+          source "$DEPLOY_BASE/.env"
           set +a
 
           TS="$(date -u +%Y%m%dT%H%M%SZ)"
-          BACKUP_DIR="/opt/flaskapp/backups"
+          BACKUP_DIR="$DEPLOY_BASE/backups"
           mkdir -p "$BACKUP_DIR"
           BACKUP_FILE="${BACKUP_DIR}/parklink_${TS}.sql.gz"
 
@@ -208,7 +213,7 @@ jobs:
 
           # Si se usa DATABASE_URL, extraemos componentes básicos con python.
           if [ -n "${DATABASE_URL:-}" ]; then
-            eval "$(DATABASE_URL="$DATABASE_URL" /opt/flaskapp/venv/bin/python - <<'PY'
+            eval "$(DATABASE_URL="$DATABASE_URL" "$DEPLOY_BASE/venv/bin/python" - <<'PY'
           import os
           import shlex
           from urllib.parse import urlsplit, unquote
@@ -252,17 +257,18 @@ jobs:
           # shellcheck disable=SC2086
           set -euo pipefail
           ssh_parklink "$SSH_TARGET" \
-            "TARGET_REVISION=$(printf %q "$TARGET_REVISION") bash -s" <<'REMOTE'
+            "DEPLOY_BASE=$(printf %q "$DEPLOY_BASE") TARGET_REVISION=$(printf %q "$TARGET_REVISION") bash -s" <<'REMOTE'
           set -euo pipefail
-          cd /opt/flaskapp/app
+          DEPLOY_BASE="${DEPLOY_BASE:-/opt/flaskapp}"
+          cd "$DEPLOY_BASE/app"
           set -a
           # shellcheck disable=SC1091
-          source /opt/flaskapp/.env
+          source "$DEPLOY_BASE/.env"
           set +a
           export FLASK_APP="${FLASK_APP:-wsgi.py}"
-          /opt/flaskapp/venv/bin/flask db upgrade "${TARGET_REVISION}"
+          "$DEPLOY_BASE/venv/bin/flask" db upgrade "${TARGET_REVISION}"
           echo "=== Revisión tras upgrade ==="
-          /opt/flaskapp/venv/bin/flask db current
+          "$DEPLOY_BASE/venv/bin/flask" db current
           REMOTE
 
       - name: "5 · Arrancar app y health check"
@@ -306,15 +312,16 @@ jobs:
           set -euo pipefail
           echo "Iniciando rollback restaurando ${BACKUP_FILE} ..."
           ssh_parklink "$SSH_TARGET" \
-            "BACKUP_FILE=$(printf %q "${BACKUP_FILE}") bash -s" <<'REMOTE'
+            "DEPLOY_BASE=$(printf %q "$DEPLOY_BASE") BACKUP_FILE=$(printf %q "${BACKUP_FILE}") bash -s" <<'REMOTE'
           set -euo pipefail
-          if [ ! -f /opt/flaskapp/.env ]; then
-            echo "ERROR: no existe /opt/flaskapp/.env"
+          DEPLOY_BASE="${DEPLOY_BASE:-/opt/flaskapp}"
+          if [ ! -f "$DEPLOY_BASE/.env" ]; then
+            echo "ERROR: no existe $DEPLOY_BASE/.env"
             exit 1
           fi
           set -a
           # shellcheck disable=SC1091
-          source /opt/flaskapp/.env
+          source "$DEPLOY_BASE/.env"
           set +a
 
           DB_HOST="${MYSQL_HOST:-localhost}"
@@ -329,7 +336,7 @@ jobs:
           fi
 
           if [ -n "${DATABASE_URL:-}" ]; then
-            eval "$(DATABASE_URL="$DATABASE_URL" /opt/flaskapp/venv/bin/python - <<'PY'
+            eval "$(DATABASE_URL="$DATABASE_URL" "$DEPLOY_BASE/venv/bin/python" - <<'PY'
           import os
           import shlex
           from urllib.parse import urlsplit, unquote
@@ -380,9 +387,10 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           set -euo pipefail
-          ssh_parklink "$SSH_TARGET" "bash -s" <<'REMOTE'
+          ssh_parklink "$SSH_TARGET" "DEPLOY_BASE=$(printf %q "$DEPLOY_BASE") bash -s" <<'REMOTE'
           set -euo pipefail
-          BACKUP_DIR="/opt/flaskapp/backups"
+          DEPLOY_BASE="${DEPLOY_BASE:-/opt/flaskapp}"
+          BACKUP_DIR="$DEPLOY_BASE/backups"
           mkdir -p "$BACKUP_DIR"
           # Conserva los 10 backups más recientes y elimina los demás.
           ls -1t "${BACKUP_DIR}"/parklink_*.sql.gz 2>/dev/null | tail -n +11 | xargs -r rm -f --

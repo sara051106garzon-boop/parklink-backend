@@ -31,6 +31,9 @@ jobs:
     environment: ${{ inputs.environment || (github.ref_name == 'main' && 'production' || 'staging') }}
     env:
       ENV_NAME: ${{ inputs.environment || (github.ref_name == 'main' && 'production' || 'staging') }}
+      # Ruta base en la EC2. Se puede sobreescribir por environment con una
+      # variable/secret DEPLOY_PATH; por defecto /opt/flaskapp.
+      DEPLOY_BASE: ${{ vars.DEPLOY_PATH || secrets.DEPLOY_PATH || '/opt/flaskapp' }}
     steps:
       - name: "Checkout código"
         uses: actions/checkout@v4
@@ -58,14 +61,21 @@ jobs:
           echo "BASH_ENV=$HOME/.ssh/parklink_ssh.sh" >> "$GITHUB_ENV"
           echo "SSH_TARGET=${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" >> "$GITHUB_ENV"
 
-      - name: "2 · Actualizar/sincronizar el código en /opt/flaskapp/app"
+      - name: "2 · Actualizar/sincronizar el código en la app"
         id: sync
         shell: bash
         run: |
           # shellcheck disable=SC2086
           set -euo pipefail
-          ssh_parklink "$SSH_TARGET" "mkdir -p /opt/flaskapp/app /opt/flaskapp/backups"
-          REMOTE_REQ_HASH=$(ssh_parklink "$SSH_TARGET" "sha256sum /opt/flaskapp/app/requirements.txt 2>/dev/null | awk '{print \$1}' || true")
+          REMOTE_REQ_HASH=$(ssh_parklink "$SSH_TARGET" "DEPLOY_BASE=$(printf %q "$DEPLOY_BASE") bash -s" <<'REMOTE'
+          set -euo pipefail
+          DEPLOY_BASE="${DEPLOY_BASE:-/opt/flaskapp}"
+          mkdir -p "$DEPLOY_BASE/app" "$DEPLOY_BASE/backups"
+          if [ -f "$DEPLOY_BASE/app/requirements.txt" ]; then
+            sha256sum "$DEPLOY_BASE/app/requirements.txt" | awk '{print $1}'
+          fi
+          REMOTE
+          )
           LOCAL_REQ_HASH=$(sha256sum requirements.txt | awk '{print $1}')
 
           RSYNC_SSH="ssh -i $HOME/.ssh/id_ed25519 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
@@ -79,7 +89,7 @@ jobs:
             --exclude '__pycache__/' \
             --exclude '*.pyc' \
             --exclude '.pytest_cache/' \
-            ./ "$SSH_TARGET:/opt/flaskapp/app/"
+            ./ "$SSH_TARGET:$DEPLOY_BASE/app/"
 
           if [ "$REMOTE_REQ_HASH" != "$LOCAL_REQ_HASH" ]; then
             echo "requirements_changed=true" >> "$GITHUB_OUTPUT"
@@ -89,16 +99,17 @@ jobs:
             echo "requirements.txt sin cambios."
           fi
 
-      - name: "3 · Actualizar dependencias en /opt/flaskapp/venv si cambió requirements.txt"
+      - name: "3 · Actualizar dependencias en el venv si cambió requirements.txt"
         if: steps.sync.outputs.requirements_changed == 'true'
         shell: bash
         run: |
           # shellcheck disable=SC2086
           set -euo pipefail
-          ssh_parklink "$SSH_TARGET" "bash -s" <<'REMOTE'
+          ssh_parklink "$SSH_TARGET" "DEPLOY_BASE=$(printf %q "$DEPLOY_BASE") bash -s" <<'REMOTE'
           set -euo pipefail
-          /opt/flaskapp/venv/bin/pip install --upgrade pip
-          /opt/flaskapp/venv/bin/pip install -r /opt/flaskapp/app/requirements.txt
+          DEPLOY_BASE="${DEPLOY_BASE:-/opt/flaskapp}"
+          "$DEPLOY_BASE/venv/bin/pip" install --upgrade pip
+          "$DEPLOY_BASE/venv/bin/pip" install -r "$DEPLOY_BASE/app/requirements.txt"
           REMOTE
 
       - name: "4 · Reiniciar flaskapp"
