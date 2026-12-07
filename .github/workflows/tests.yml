@@ -3,9 +3,9 @@ name: Pruebas
 # Se ejecuta en cada push (a cualquier rama) y en cada Pull Request hacia main.
 # Así cada integrante ve si sus pruebas rompen algo antes de pedir el merge.
 #
-# Los mismos pasos se reutilizan desde "Despliegue a AWS EC2" mediante la acción
-# compuesta .github/actions/pruebas-parklink, de modo que el despliegue solo
-# ocurre si esta misma suite pasa.
+# La suite se ejecuta en cada push y PR de forma independiente. El workflow
+# "Deploy App" (.github/workflows/deploy.yml) despliega en EC2 y NO ejecuta
+# migraciones; estas viven en "03 - Scheduled Migrations".
 on:
   push:
     branches: ["**"]

@@ -4,6 +4,7 @@ from .turno import Turno
 from .acceso import Acceso
 from .celda import Celda
 from .novedad import Novedad
+from .reserva import Reserva
 from .visitante import Visitante
 from .log_auditoria import LogAuditoria
 from .alertas import Alerta

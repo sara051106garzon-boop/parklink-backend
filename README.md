@@ -167,10 +167,10 @@ Vercel (frontend) ── HTTPS /api/* ── rewrite ─────────
 | `run.py` | Solo desarrollo local (`python run.py`); **no** se usa en EC2. |
 | `seed.py` | Crea de forma idempotente `admin@gmail.com` y `guardia1@gmail.com` con hash **Flask-Bcrypt** (`$2b$...`). **No lo ejecuta el workflow**: se corre una vez a mano. |
 | `app/config/settings.py` | Lee `.env` con `python-dotenv` (`override=False`, las variables reales del contenedor mandan); normaliza `DATABASE_URL` a PyMySQL + `utf8mb4`; define `CORS_ORIGINS`, `APP_PORT`, `FLASK_DEBUG`, `SECRET_KEY`, `JWT_SECRET_KEY`, `MAIL_*`. |
-| `app/__init__.py` | Crea la app, registra blueprints `/api/*`, CORS, SocketIO, Flask-Migrate y la ruta **`GET /health`** que usa el healthcheck. |
-| `.github/workflows/deploy.yml` | Pipeline **Despliegue a AWS EC2**: job `tests` (puerta obligatoria) + job `deploy` (SSH a la instancia) + job `migraciones` (reutiliza el workflow de migraciones). |
-| `.github/workflows/migraciones.yml` | Pipeline **Migraciones de base de datos**: workflow reutilizable/manual que aplica `flask db upgrade` en un contenedor temporal del entorno. |
-| `.github/actions/pruebas-parklink/action.yml` | Acción compuesta reutilizada por `tests.yml` y `deploy.yml`: Python 3.12, dependencias, verificación de aislamiento de BD y `pytest -v`. |
+| `app/__init__.py` | Crea la app, registra blueprints `/api/*`, CORS, SocketIO, Flask-Migrate, importa todos los modelos (para Alembic) y expone **`GET /health`**, que ejecuta `SELECT 1` y responde `{"status": "ok"}`. |
+| `.github/workflows/deploy.yml` | Pipeline **Deploy App**: sincroniza `/opt/flaskapp/app`, actualiza el venv si cambia `requirements.txt`, reinicia `flaskapp` y verifica `/health`. No ejecuta migraciones. |
+| `.github/workflows/03-scheduled-migrations.yml` | Pipeline **03 - Scheduled Migrations**: revisa pendientes, guardia expand/contract, backup, `flask db upgrade`, health check y rollback. Se lanza a mano o los domingos 03:00 (Bogotá). |
+| `.github/actions/pruebas-parklink/action.yml` | Acción compuesta reutilizada por `tests.yml`: Python 3.12, dependencias, verificación de aislamiento de BD y `pytest -v`. |
 | `cargar-secrets.ps1` | Helper de Windows para crear/actualizar los **8 secrets** de cada GitHub Environment (`staging` y `production`). |
 
 ### Paso 0 — Requisitos previos
@@ -638,74 +638,65 @@ navegador deben ir a `https://parklink-app.vercel.app/api/...`, **nunca** a
 > 🔐 Cambia las contraseñas por defecto de `seed.py` (`AdminPassword123*`,
 > `VigilantePassword123*`) tras el primer acceso.
 
-### Despliegue y migraciones automatizados con GitHub Actions (opcional)
+### Despliegue y migraciones automatizados con GitHub Actions
 
-El despliegue y las migraciones están **separados en dos workflows**, cada uno
-ejecutable por su cuenta:
+El despliegue de la app y las migraciones están **separados en dos workflows**
+independientes. Ninguno llama al otro:
 
 | Workflow | Archivo | Qué hace |
 | :--- | :--- | :--- |
-| **Despliegue a AWS EC2** | `.github/workflows/deploy.yml` | Pruebas + actualiza código, `.env`, imágenes y contenedores. Al final reutiliza el workflow de migraciones. |
-| **Migraciones de base de datos** | `.github/workflows/migraciones.yml` | Aplica `flask db upgrade` (Alembic) contra el MySQL del entorno. Se puede lanzar a mano o ser invocado por el despliegue. |
+| **Deploy App** | `.github/workflows/deploy.yml` | Sincroniza el código en `/opt/flaskapp/app`, actualiza `/opt/flaskapp/venv` si cambió `requirements.txt`, reinicia `systemd flaskapp` y verifica `http://localhost/health`. **No ejecuta migraciones.** |
+| **03 - Scheduled Migrations** | `.github/workflows/03-scheduled-migrations.yml` | Revisa pendientes, aplica la guardia expand/contract, hace backup, ejecuta `flask db upgrade`, valida `/health` y hace rollback si algo falla. Se lanza a mano o los domingos 03:00 (Bogotá). |
 
 Es la vía recomendada para el día a día, pero **no sustituye** el primer
 `seed.py` ni la creación inicial de los GitHub Environments.
 
 #### Cómo están construidos los workflows
 
-**`deploy.yml` — Despliegue a AWS EC2**
+**`deploy.yml` — Deploy App**
 
+- **Disparadores:** `push` a `main` → `production`; `push` a `staging` →
+  `staging`; `workflow_dispatch` con elección de entorno.
 - **Permisos:** `contents: read`.
 - **Concurrencia:** `deploy-<entorno>`, sin cancelar el despliegue en curso.
-- **Entorno resuelto una sola vez** en `env.DEPLOY_ENV`:
-  `workflow_dispatch` → input; tag → `production`; push a `main` → `staging`.
-- **Job `tests`** (`Pruebas (bloquean el despliegue)`, 15 min):
-  `actions/checkout@v4` + `./.github/actions/pruebas-parklink`. Corre sobre
-  SQLite en memoria, sin secrets de entorno, y **aborta si detecta
-  `DATABASE_URL`**.
-- **Job `deploy`** (20 min): `needs: tests`, usa el GitHub Environment resuelto,
-  hace checkout en el runner y ejecuta por SSH el script remoto.
-- **Job `migraciones`**: `needs: deploy`; llama a `migraciones.yml`
-  (`workflow_call`) con el mismo entorno. Si el despliegue falla, no migra.
-- **Resumen:** publica entorno, resultado de las pruebas, estado del job, commit
-  y ref en el **GitHub Step Summary**.
+- **Entorno:** `${{ inputs.environment || (github.ref_name == 'main' && 'production' || 'staging') }}`.
+- **Pasos:** preparar SSH, sincronizar `/opt/flaskapp/app` con `rsync` (sin
+  tocar `.env`, `venv` ni `backups`), actualizar dependencias si cambió
+  `requirements.txt`, reiniciar `flaskapp` y verificar
+  `systemctl is-active flaskapp` + `http://localhost/health` con reintentos.
+  Si falla, muestra `journalctl -u flaskapp` y falla el job.
 
-**`migraciones.yml` — Migraciones de base de datos**
+**`03-scheduled-migrations.yml` — Scheduled Migrations**
 
-- **Disparadores:** `workflow_call` (lo invoca el despliegue) y
-  `workflow_dispatch` (manual, con elección de `staging`/`production`).
-- **Permisos:** `contents: read`.
-- **Concurrencia:** `migraciones-<entorno>`, sin cancelar la migración en curso.
-- **Job `migrar`** (20 min): declara `environment: <entorno>` para recibir sus
-  secrets, actualiza el código al commit del run, reconstruye la imagen con
-  caché y ejecuta `flask db upgrade` en un contenedor temporal
-  (`docker compose run --rm web`), sin reiniciar la app. Reintenta mientras
-  MySQL arranca y verifica que la base quedó en la revisión `head` de Alembic.
-- **Resumen:** publica entorno, resultado, commit y ref.
+- **Disparadores:** `workflow_dispatch` (entorno, `target_revision`, `dry_run`,
+  `allow_contract`) y `schedule` los domingos `0 8 * * 0` UTC (03:00 Bogotá)
+  para `production` con `dry_run=false`, `allow_contract=false` y
+  `target_revision=head`.
+- **Environment:** `${{ inputs.environment || 'production' }}`.
+- **Secrets:** `EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY`, `EC2_KNOWN_HOSTS`,
+  `BACKUP_S3_BUCKET`, `SLACK_WEBHOOK_URL`.
+- **Pasos 0 a 9:** preparar SSH; revisar `flask db current`, `flask db heads` y
+  `flask db upgrade --sql` (si no hay pendientes o `dry_run=true`, termina sin
+  tocar la app/BD; si hay `DROP`/`RENAME`/`MODIFY`/`CHANGE` y
+  `allow_contract=false`, falla); detener `flaskapp`; backup `.sql.gz` en
+  `/opt/flaskapp/backups/` y subida opcional a S3; `flask db upgrade
+  <target_revision>`; arrancar `flaskapp` y validar `/health`; rollback
+  restaurando el backup si falla el upgrade o el health check; asegurar
+  `flaskapp` activo; limpiar backups antiguos; notificar a Slack si
+  `SLACK_WEBHOOK_URL` está configurado.
 
-> 💡 Si en `production` activaste **Required reviewers**, el job `migraciones`
-> puede pedir una **segunda aprobación**: declara el mismo environment que el
-> despliegue. Es el comportamiento esperado de GitHub, no un fallo del pipeline.
+**Disparadores reales de `deploy.yml`:**
 
-**Disparadores reales:**
+| Evento | Entorno resuelto |
+| :--- | :--- |
+| `push` a `main` | `production` |
+| `push` a `staging` | `staging` |
+| `workflow_dispatch` | input (`staging`/`production`) |
+| Pull Request / otras ramas | Solo corre `tests.yml`; no despliega |
 
-| Evento | `github.ref_type` | Entorno resuelto | ¿Ejecuta el paso SSH? |
-| :--- | :--- | :--- | :--- |
-| `push` a `main` | `branch` | `staging` | Sí |
-| `push` de tag `v*` | `tag` | `production` | **No** con la condición actual² |
-| `workflow_dispatch` en `main` | `branch` | input (`staging`/`production`) | Sí |
-| Pull Request | — | — | No: solo corre `tests.yml` |
-| Push a otra rama | — | — | No: solo corre `tests.yml` |
-
-> ² **Nota de precisión sobre los tags.** El job resuelve `production` para un
-> tag `v*`, pero el paso `Conectar por SSH y desplegar` tiene
-> `if: ${{ !(github.ref_type == 'tag' && github.event_name == 'push') }}`. En un
-> push de tag esa condición es falsa y el paso se omite: el job termina solo con
-> el resumen y **no despliega**. Mientras esa línea siga así, el camino
-> garantizado a producción es `workflow_dispatch` con
-> `environment: production` (UI o `gh workflow run`). Si quieres que los tags
-> desplieguen de verdad, elimina ese `if` del paso (o ajústalo) y pruébalo con un
-> tag de prueba; el resto de la guía no cambia.
+> 💡 Hoy el repo tiene `main` y ramas `*_DEV`. Si aún no existe `staging`,
+> créala o ajusta `on.push.branches` en `deploy.yml` para usar la rama que
+> prefieras como staging.
 
 #### 1. Crear los GitHub Environments
 
@@ -808,226 +799,170 @@ gh secret list --env staging
 ```bash
 git add .
 git commit -m "mi cambio"
+git push origin staging
+```
+
+El workflow **Deploy App** sincroniza `/opt/flaskapp/app` en `staging`,
+actualiza dependencias si cambió `requirements.txt`, reinicia `flaskapp` y
+valida `/health`. No ejecuta migraciones.
+
+**Producción (automático desde `main` o manual):**
+
+```bash
 git push origin main
 ```
 
-El workflow corre `tests`, despliega en `staging` por SSH y, si el despliegue
-termina bien, ejecuta el job `migraciones`.
+o:
 
-**Producción (manual, camino garantizado):**
-
-1. GitHub → **Actions → Despliegue a AWS EC2 → Run workflow**.
-2. Rama: `main`; entorno: `production`; **Run workflow**.
-3. O por CLI:
-
-   ```bash
-   gh workflow run deploy.yml -f environment=production --ref main
-   gh run list --workflow=deploy.yml --limit 5
-   gh run watch
-   ```
-
-**Tag `v*` (revisar la nota²):**
+1. GitHub → **Actions → Deploy App → Run workflow**.
+2. Entorno: `production`; **Run workflow**.
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+gh workflow run deploy.yml -f environment=production --ref main
+gh run list --workflow=deploy.yml --limit 5
+gh run watch
 ```
-
-Con el `if` actual del paso SSH, el tag **no** ejecuta el despliegue. Si corriges
-esa condición, este comando desplegará `production`.
 
 **Verificación tras el pipeline:**
 
 ```bash
-curl -sS http://3.138.221.70:8001/health
-ssh -i "ruta\tu-llave.pem" ubuntu@3.138.221.70 \
-  "cd /home/ubuntu/parklink-production && git rev-parse --short HEAD && docker compose ps"
+curl -sS http://localhost/health
+ssh -i "ruta\tu-llave.pem" ubuntu@<EC2_HOST> \
+  "systemctl is-active flaskapp && journalctl -u flaskapp -n 50 --no-pager"
 ```
-
-El commit que imprime `git rev-parse` debe coincidir con el `github.sha` del run.
 
 **Migraciones manuales (sin volver a desplegar):**
 
-Si una migración falló, si aplicaste una corrección solo en `migrations/` o si
-necesitas reintentar sobre una base existente, lanza el workflow de migraciones
-por separado:
-
-1. GitHub → **Actions → Migraciones de base de datos → Run workflow**.
-2. Rama: `main`; entorno: `staging` o `production`; **Run workflow**.
+1. GitHub → **Actions → 03 - Scheduled Migrations → Run workflow**.
+2. Entorno: `staging` o `production`; `dry_run` según corresponda.
 3. O por CLI:
 
-   ```bash
-   gh workflow run migraciones.yml -f environment=staging --ref main
-   gh run list --workflow=migraciones.yml --limit 5
-   gh run watch
-   ```
+```bash
+gh workflow run 03-scheduled-migrations.yml \
+  -f environment=staging -f target_revision=head -f dry_run=true -f allow_contract=false --ref main
+gh run list --workflow=03-scheduled-migrations.yml --limit 5
+gh run watch
+```
 
-El workflow actualiza el código de la EC2 al commit del run, reconstruye la
-imagen con caché y aplica `flask db upgrade` en un contenedor temporal. No
-reinicia la app, así que el código nuevo no entra en servicio hasta el próximo
-despliegue.
+El workflow revisa el estado, hace backup, detiene `flaskapp`, ejecuta
+`flask db upgrade`, arranca la app y valida `/health`. Si algo falla, restaura
+el backup y deja el job en rojo.
 
-#### 4. Qué hacen exactamente los jobs en la EC2
+#### 4. Qué hacen exactamente los workflows en la EC2
 
-El runner de GitHub **no** construye la imagen: solo se conecta por SSH y ejecuta
-un script remoto (`set -euo pipefail`). En orden:
+**`deploy.yml` (Deploy App):**
 
-1. **Valida** que `DEPLOY_ENV` sea `staging` o `production` y que los 8 secrets
-   no estén vacíos.
-2. **Prepara la llave SSH**: `~/.ssh/ec2_deploy_key` con permisos `600`, añade la
-   huella del host con `ssh-keyscan` y conecta con
-   `StrictHostKeyChecking=yes -o ConnectTimeout=20`.
-3. **Actualiza el código** en `DEPLOY_PATH`:
-   - Si hay `.git`: `git fetch --prune --tags origin`, `git fetch origin
-     "$GITHUB_REF_NAME"`, `git reset --hard FETCH_HEAD`, `git clean -fd`.
-   - Si no hay `.git`: `git init`, agrega `origin`, `fetch --depth=1` del ref y
-     `checkout -B "$GITHUB_REF_NAME" FETCH_HEAD`.
-4. **Escribe `.env`** con las 5 variables indicadas en el Paso 3, permisos `600`.
-5. **Exporta** `COMPOSE_PROJECT_NAME=parklink-<entorno>` y
-   `PARKLINK_ENV=<entorno>`; deriva `DB_USER`, `DB_PASSWORD` y `DB_NAME` desde
-   `DATABASE_URL` y valida el formato.
-6. **Comprueba Docker** (`docker info`) y que exista `docker-compose.yml`;
-   detecta `docker compose` (plugin v2) o `docker-compose` (v1).
-7. **Reinicia** con `docker compose down --remove-orphans` y luego
-   `docker compose up -d --build --remove-orphans`. Antes de levantar, aborta si
-   el puerto `${APP_PORT}` ya está publicado por otro contenedor (protege el
-   caso staging/production en el mismo host).
-8. **Verifica la BD** con un `SELECT 1` real.
-9. **Espera `/health`** hasta 30 intentos × 3 s (90 s). Si falla, imprime
-   `docker compose ps`, el healthcheck de Docker y los últimos 80 logs.
-10. **Publica el resumen** en GitHub Step Summary.
+1. Prepara la llave SSH y `known_hosts`.
+2. Sincroniza el repo en `/opt/flaskapp/app` con `rsync --delete`, excluyendo
+   `.env`, `venv`, `backups`, `.git`, `__pycache__`, etc.
+3. Si cambió `requirements.txt`, ejecuta `pip install -r` dentro de
+   `/opt/flaskapp/venv`.
+4. `sudo -n /usr/bin/systemctl restart flaskapp`.
+5. Verifica `systemctl is-active flaskapp` y `http://localhost/health` (20
+   intentos × 3 s). Si falla, imprime `journalctl -u flaskapp` y falla.
 
-> Las migraciones ya no forman parte de este job: las ejecuta el job
-> `migraciones` (workflow separado) cuando el despliegue termina bien.
+**`03-scheduled-migrations.yml` (Scheduled Migrations):**
 
-**Job `migraciones` (`migraciones.yml`):**
-
-1. Valida `DEPLOY_ENV` y los 4 secrets que usa: `EC2_HOST`, `EC2_USER`,
-   `EC2_SSH_KEY` y `DEPLOY_PATH`.
-2. Prepara la llave SSH igual que el deploy (`~/.ssh/ec2_deploy_key`, `600`).
-3. Actualiza el código al commit del run y reconstruye la imagen con
-   `docker compose build web` (usa la caché si no cambió nada).
-4. Deriva `DB_USER`, `DB_PASSWORD` y `DB_NAME` desde el `.env` de la EC2 y
-   exporta `COMPOSE_PROJECT_NAME=parklink-<entorno>`.
-5. Aplica `docker compose run --rm web flask --app wsgi db upgrade` en un
-   contenedor temporal, reintentando hasta 20 veces cada 3 s mientras MySQL
-   arranca. No reinicia la app ni publica su puerto.
-6. Ejecuta `flask db current` y falla si la base no quedó en la revisión
-   `(head)` de Alembic.
-7. Publica el resumen en GitHub Step Summary.
-
-> ⚠️ `git reset --hard` + `git clean -fd` descartan cualquier cambio hecho a mano
-> en la EC2. No edites código en el servidor: hazlo en una rama y despliega.
->
-> ⚠️ `docker compose down` implica una **breve interrupción** del servicio en cada
-> despliegue. Para cero downtime haría falta un balanceador o un despliegue
-> blue/green (no implementado).
+1. Carga `/opt/flaskapp/.env`, consulta `flask db current`, `flask db heads` y
+   `flask db upgrade --sql <target>`.
+2. Si no hay pendientes o `dry_run=true`, termina sin detener la app.
+3. Si hay `DROP`/`RENAME`/`MODIFY`/`CHANGE` y `allow_contract=false`, falla.
+4. Detiene `flaskapp` (`systemctl stop`).
+5. Crea `/opt/flaskapp/backups/parklink_<UTC>.sql.gz` y lo sube a S3 si
+   `BACKUP_S3_BUCKET` está definido y `aws` está instalado.
+6. Ejecuta `flask db upgrade <target_revision>`.
+7. Arranca `flaskapp` y valida `/health`.
+8. Si falla el upgrade o el health check, restaura el `.sql.gz` y arranca la
+   app; el job queda en rojo.
+9. Asegura `flaskapp` activo, limpia backups locales antiguos (conserva 10) y
+   notifica a Slack si `SLACK_WEBHOOK_URL` está configurado.
 
 **Lo que los workflows NO hacen:**
 
-- No ejecuta `seed.py` (hazlo una vez por base nueva).
-- No escribe `CORS_ORIGINS` ni `MAIL_*` en `.env`.
-- No publica MySQL en `3306` (correcto: solo red interna).
-- No configura TLS ni un dominio para el backend.
-- No hace backup de la base de datos antes de migrar (hazlo tú si hay datos
-  críticos).
+- No ejecutan `seed.py` (hazlo una vez por base nueva).
+- No escriben `.env` (créalo en `/opt/flaskapp/.env`).
+- No configuran Nginx, systemd ni TLS; se asume la Guía 03.
+- No ejecutan migraciones desde `deploy.yml`.
 
 #### 5. Primer despliegue automatizado: checklist
 
-1. La EC2 está **Running**, con Elastic IP `3.138.221.70`.
-2. El Security Group permite `22` desde los runners de GitHub (ver Paso 1) y
-   `8001`/`8000` según el entorno.
-3. `docker --version`, `docker compose version` y `docker run --rm hello-world`
-   funcionan sin `sudo` con el usuario `ubuntu`.
-4. La carpeta `DEPLOY_PATH` existe y es escribible por `ubuntu` (el workflow no la
-   crea; ver Paso 3).
-5. Existen los Environments `staging` y `production` con sus **8 secrets**.
-6. Ejecuta primero **staging** (`workflow_dispatch` o push a `main`) y revisa el
-   run en verde: deben pasar los jobs `tests`, `deploy` y `migraciones`.
-7. Verifica `curl http://3.138.221.70:8000/health`.
+1. La EC2 está **Running** y el Security Group permite `22` desde GitHub.
+2. Existen `/opt/flaskapp/app`, `/opt/flaskapp/venv` y `/opt/flaskapp/.env`.
+3. Existe la unidad `flaskapp.service` y Nginx proxya `/health` y `/api/*`.
+4. `sudo -n /usr/bin/systemctl status flaskapp` funciona sin pedir contraseña
+   para el usuario `EC2_USER`.
+5. Existen los Environments `staging` y `production` con los secrets
+   `EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY`, `EC2_KNOWN_HOSTS` (y opcionalmente
+   `BACKUP_S3_BUCKET`, `SLACK_WEBHOOK_URL`).
+6. Haz un `workflow_dispatch` de **03 - Scheduled Migrations** con
+   `dry_run=true` para ver el SQL pendiente.
+7. Haz un `workflow_dispatch` de **Deploy App** a `staging` y revisa que el job
+   quede verde.
 8. Si la base es nueva, siembra **una vez**:
 
    ```bash
-   ssh -i "ruta\tu-llave.pem" ubuntu@3.138.221.70
-   cd /home/ubuntu/parklink-staging
-   export PARKLINK_ENV=staging COMPOSE_PROJECT_NAME=parklink-staging
-   docker compose exec -T web python seed.py
+   ssh -i "ruta\tu-llave.pem" ubuntu@<EC2_HOST>
+   cd /opt/flaskapp/app
+   /opt/flaskapp/venv/bin/python seed.py
    ```
 
-9. Repite para **production** y verifica
-   `curl http://3.138.221.70:8001/health` y el login.
-10. Confirma que el `rewrite` de Vercel apunta a `http://3.138.221.70:8001`.
+9. Repite para **production** y verifica `curl http://localhost/health` y el
+   login.
 
 #### 6. Rollback y operación
 
-**Rollback por CI (recomendado):** revierte el commit con un PR (`main` está
-protegida) y deja que el pipeline despliegue de nuevo.
+**Rollback por CI (recomendado):** revierte el commit con un PR a `main` y deja
+que **Deploy App** despliegue de nuevo.
 
 ```bash
 git checkout -b rollback/<sha>
 git revert <sha>
 git push origin rollback/<sha>
-# Abre un PR a main; al mergear, staging se redespliega solo.
-# Cuando el PR esté mergeado, despliega production:
-gh workflow run deploy.yml -f environment=production --ref main
+# Abre un PR a main; al mergear, production se redespliega solo.
 ```
 
 **Rollback manual de emergencia** (el siguiente deploy de CI lo sobrescribe):
 
 ```bash
-ssh -i "ruta\tu-llave.pem" ubuntu@3.138.221.70
-cd /home/ubuntu/parklink-production
-export PARKLINK_ENV=production COMPOSE_PROJECT_NAME=parklink-production
-
-git fetch --all --tags
+ssh -i "ruta\tu-llave.pem" ubuntu@<EC2_HOST>
+cd /opt/flaskapp/app
+git fetch --all
 git reset --hard <commit-anterior>
-docker compose up -d --build
-docker compose exec -T web flask --app wsgi db upgrade
-curl -fsS http://127.0.0.1:8001/health
+sudo -n /usr/bin/systemctl restart flaskapp
+curl -fsS http://localhost/health
 ```
 
-**Backup y restauración de MySQL** (sin exponer credenciales; usa las variables
-del propio contenedor):
+**Backup y restauración de MySQL** (usa las variables de `/opt/flaskapp/.env`):
 
 ```bash
-cd /home/ubuntu/parklink-production
-export PARKLINK_ENV=production COMPOSE_PROJECT_NAME=parklink-production
-
+set -a; source /opt/flaskapp/.env; set +a
 # Backup
-docker compose exec -T db sh -c \
-  'exec mysqldump -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' \
-  > "backup-$(date +%F-%H%M).sql"
+mysqldump --single-transaction -h "${MYSQL_HOST:-localhost}" -P "${MYSQL_PORT:-3306}" \
+  -u "${MYSQL_USER:-root}" -p "${MYSQL_DATABASE:-parklink}" | gzip \
+  > "/opt/flaskapp/backups/manual-$(date +%F-%H%M).sql.gz"
 
 # Restauración (⚠️ sobrescribe datos)
-docker compose exec -T db sh -c \
-  'exec mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' \
-  < backup-2026-11-24-1200.sql
+gunzip -c /opt/flaskapp/backups/manual-2026-12-07-1200.sql.gz | \
+  mysql -h "${MYSQL_HOST:-localhost}" -P "${MYSQL_PORT:-3306}" \
+  -u "${MYSQL_USER:-root}" -p "${MYSQL_DATABASE:-parklink}"
 ```
 
 **Operación diaria:**
 
 ```bash
-cd /home/ubuntu/parklink-production
-export PARKLINK_ENV=production COMPOSE_PROJECT_NAME=parklink-production
-
-docker compose ps
-docker compose logs --tail=100 web
-docker inspect --format '{{.State.Status}} | {{.State.Health.Status}}' parklink-production-web
-git rev-parse --short HEAD
+sudo -n /usr/bin/systemctl status flaskapp
+sudo -n /usr/bin/journalctl -u flaskapp -n 100 --no-pager
+curl -fsS http://localhost/health
+ls -lh /opt/flaskapp/backups
 df -h
-docker system df
 ```
-
-> Recuerda exportar `PARKLINK_ENV` y `COMPOSE_PROJECT_NAME` en **cualquier**
-> terminal manual. Sin ellas, un `docker compose up` usaría el sufijo `local` y
-> crearía un volumen/red distintos (base vacía).
 
 #### 7. Checklist de seguridad
 
 - [ ] `3306` **no** está abierto en el Security Group.
 - [ ] `22` está restringido a tu IP y/o a los runners de GitHub (ver Paso 1).
 - [ ] La llave `.pem` tiene permisos `400/600` y nunca se commitea.
-- [ ] Los 8 secrets viven en los GitHub Environments, no en el código.
+- [ ] Los secrets (`EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY`, `EC2_KNOWN_HOSTS`, `BACKUP_S3_BUCKET`, `SLACK_WEBHOOK_URL`) viven en los GitHub Environments, no en el código.
 - [ ] `.env` está en `.gitignore` y con permisos `600` en la EC2.
 - [ ] `FLASK_DEBUG=0` en producción.
 - [ ] `SECRET_KEY` y `JWT_SECRET_KEY` son largas, aleatorias y distintas.
@@ -1106,7 +1041,7 @@ git push origin diego_DEV
 | `ERROR 2003 / Can't connect to MySQL server on 'db'` | MySQL aún no está listo o el host es incorrecto | Espera el healthcheck y reintenta las migraciones; el host debe ser `db`. |
 | `curl /health` no responde | Contenedor caído o puerto mal mapeado | `docker ps -a` y `docker compose logs -f web`. |
 | Error de conexión a MySQL | Credenciales/host de `DATABASE_URL` | El host debe ser `db` y coincidir con `DB_USER`/`DB_PASSWORD`/`DB_NAME`. |
-| Migraciones no aplican | MySQL aún arrancando o commit sin desplegar | Relanza **Actions → Migraciones de base de datos** (`gh workflow run migraciones.yml -f environment=<entorno>`) o reintenta `docker compose run --rm web flask --app wsgi db upgrade`. |
+| Migraciones no aplican | MySQL no responde o commit sin desplegar | Relanza **Actions → 03 - Scheduled Migrations** (`gh workflow run 03-scheduled-migrations.yml -f environment=<entorno> -f dry_run=false -f allow_contract=false --ref main`) y revisa el SQL/estado del paso 1. |
 | `El puerto ya está en uso` | Otro entorno usa el mismo `APP_PORT` | Asigna un `APP_PORT` distinto por entorno. |
 | Error de CORS desde el navegador | Origen no listado | Agrega el dominio a `CORS_ORIGINS` (o usa el proxy de Vercel). |
 | `Permission denied` con Docker | Usuario sin grupo `docker` | `sudo usermod -aG docker $USER` y `newgrp docker`. |

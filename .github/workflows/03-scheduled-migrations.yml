@@ -1,0 +1,415 @@
+name: "03 - Scheduled Migrations"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Entorno destino"
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+        default: staging
+      target_revision:
+        description: "Revisión destino de Alembic (ej. head o <revision>)"
+        required: true
+        type: string
+        default: head
+      dry_run:
+        description: "Solo revisar SQL/estado (no detiene app ni aplica cambios)"
+        required: true
+        type: boolean
+        default: true
+      allow_contract:
+        description: "Permitir cambios destructivos (DROP/RENAME/MODIFY/CHANGE) en fase contract"
+        required: true
+        type: boolean
+        default: false
+  schedule:
+    # Domingos 03:00 hora Bogotá (UTC-5) = 08:00 UTC
+    - cron: "0 8 * * 0"
+
+# Evita dos migraciones simultáneas sobre la misma infraestructura.
+concurrency:
+  group: scheduled-migrations
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    name: Migrar BD (${{ inputs.environment || 'production' }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'production' }}
+    env:
+      TARGET_REVISION: ${{ github.event_name == 'schedule' && 'head' || inputs.target_revision }}
+      DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
+      ALLOW_CONTRACT: ${{ github.event_name == 'schedule' && 'false' || inputs.allow_contract }}
+      ENV_NAME: ${{ inputs.environment || 'production' }}
+    steps:
+      - name: "0 · Preparar conexión SSH"
+        shell: bash
+        run: |
+          # shellcheck disable=SC2086
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          if [ -n "${{ secrets.EC2_KNOWN_HOSTS }}" ]; then
+            printf '%s\n' "${{ secrets.EC2_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
+          fi
+          chmod 600 ~/.ssh/known_hosts
+          cat > ~/.ssh/parklink_ssh.sh <<'EOF'
+          ssh_parklink() {
+            ssh -i "$HOME/.ssh/id_ed25519" -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$HOME/.ssh/known_hosts" "$@"
+          }
+          EOF
+          echo "BASH_ENV=$HOME/.ssh/parklink_ssh.sh" >> "$GITHUB_ENV"
+          echo "SSH_TARGET=${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}" >> "$GITHUB_ENV"
+
+      - name: "1 · Revisar pendientes y guardia expand/contract"
+        id: check
+        shell: bash
+        run: |
+          # shellcheck disable=SC2086
+          set -euo pipefail
+          ssh_parklink "$SSH_TARGET" \
+            "TARGET_REVISION=$(printf %q "$TARGET_REVISION") DRY_RUN=$(printf %q "$DRY_RUN") ALLOW_CONTRACT=$(printf %q "$ALLOW_CONTRACT") bash -s" <<'REMOTE' | tee /tmp/migration_check.txt
+          set -euo pipefail
+          if [ ! -f /opt/flaskapp/.env ]; then
+            echo "ERROR: no existe /opt/flaskapp/.env"
+            exit 1
+          fi
+          if [ ! -d /opt/flaskapp/app ]; then
+            echo "ERROR: no existe /opt/flaskapp/app"
+            exit 1
+          fi
+          FLASK_BIN="/opt/flaskapp/venv/bin/flask"
+          if [ ! -x "$FLASK_BIN" ]; then
+            echo "ERROR: no existe el ejecutable $FLASK_BIN"
+            exit 1
+          fi
+
+          cd /opt/flaskapp/app
+          set -a
+          # shellcheck disable=SC1091
+          source /opt/flaskapp/.env
+          set +a
+          export FLASK_APP="${FLASK_APP:-wsgi.py}"
+
+          echo "=== Entorno ==="
+          echo "TARGET_REVISION=${TARGET_REVISION}"
+          echo "DRY_RUN=${DRY_RUN}"
+          echo "ALLOW_CONTRACT=${ALLOW_CONTRACT}"
+
+          echo "=== Revisión actual ==="
+          CURRENT="$($FLASK_BIN db current 2>&1 || true)"
+          echo "$CURRENT"
+
+          echo "=== Heads ==="
+          HEADS="$($FLASK_BIN db heads 2>&1 || true)"
+          echo "$HEADS"
+
+          echo "=== SQL pendiente (upgrade --sql ${TARGET_REVISION}) ==="
+          SQL="$($FLASK_BIN db upgrade --sql "${TARGET_REVISION}" 2>&1 || true)"
+          echo "$SQL"
+
+          PENDING="true"
+          if echo "$CURRENT" | grep -q '(head)'; then
+            CURRENT_REVS="$(echo "$CURRENT" | sed 's/ (head)//g' | awk '{print $1}' | sort | tr '\n' ' ' | xargs || true)"
+            HEAD_REVS="$(echo "$HEADS" | sed 's/ (head)//g' | awk '{print $1}' | sort | tr '\n' ' ' | xargs || true)"
+            if [ "$TARGET_REVISION" = "head" ] && [ -n "$CURRENT_REVS" ] && [ "$CURRENT_REVS" = "$HEAD_REVS" ]; then
+              PENDING="false"
+            fi
+          fi
+
+          if [ "$PENDING" = "false" ]; then
+            echo "No hay migraciones pendientes."
+            echo "SHOULD_MIGRATE=false"
+            exit 0
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run activo: se muestra el SQL/estado y no se aplica ningún cambio."
+            echo "SHOULD_MIGRATE=false"
+            exit 0
+          fi
+
+          if [ "$ALLOW_CONTRACT" != "true" ]; then
+            if echo "$SQL" | grep -Eiw 'DROP|RENAME|MODIFY|CHANGE' >/dev/null; then
+              echo "ERROR: Se detectaron operaciones destructivas (DROP/RENAME/MODIFY/CHANGE) y allow_contract=false."
+              echo "Revise el SQL y ejecute manualmente con allow_contract=true solo cuando la fase contract sea segura."
+              exit 2
+            fi
+          fi
+
+          echo "SHOULD_MIGRATE=true"
+          REMOTE
+          SHOULD_MIGRATE="$(grep '^SHOULD_MIGRATE=' /tmp/migration_check.txt | tail -1 | cut -d= -f2 || true)"
+          if [ -z "$SHOULD_MIGRATE" ]; then
+            # Si el script remoto falló antes de imprimir SHOULD_MIGRATE, propagamos fallo.
+            if grep -q "ERROR: Se detectaron operaciones destructivas" /tmp/migration_check.txt; then
+              echo "should_migrate=false" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            echo "No se pudo determinar el estado de la migración."
+            exit 1
+          fi
+          echo "should_migrate=${SHOULD_MIGRATE}" >> "$GITHUB_OUTPUT"
+
+      - name: "2 · Modo mantenimiento ON (detener app)"
+        if: steps.check.outputs.should_migrate == 'true'
+        shell: bash
+        run: |
+          # shellcheck disable=SC2086
+          set -euo pipefail
+          ssh_parklink "$SSH_TARGET" "sudo -n /usr/bin/systemctl stop flaskapp"
+
+      - name: "3 · Backup de la base de datos"
+        id: backup
+        if: steps.check.outputs.should_migrate == 'true'
+        shell: bash
+        env:
+          BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+        run: |
+          # shellcheck disable=SC2086
+          set -euo pipefail
+          BACKUP_FILE=$(ssh_parklink "$SSH_TARGET" "BACKUP_S3_BUCKET=$(printf %q "${BACKUP_S3_BUCKET}") bash -s" <<'REMOTE'
+          set -euo pipefail
+          if [ ! -f /opt/flaskapp/.env ]; then
+            echo "ERROR: no existe /opt/flaskapp/.env" >&2
+            exit 1
+          fi
+          set -a
+          # shellcheck disable=SC1091
+          source /opt/flaskapp/.env
+          set +a
+
+          TS="$(date -u +%Y%m%dT%H%M%SZ)"
+          BACKUP_DIR="/opt/flaskapp/backups"
+          mkdir -p "$BACKUP_DIR"
+          BACKUP_FILE="${BACKUP_DIR}/parklink_${TS}.sql.gz"
+
+          DB_HOST="${MYSQL_HOST:-localhost}"
+          DB_PORT="${MYSQL_PORT:-3306}"
+          DB_NAME="${MYSQL_DATABASE:-${DB_NAME:-parklink}}"
+          DB_USER="${MYSQL_USER:-${DB_USER:-root}}"
+          DB_PASS="${MYSQL_PASSWORD:-${DB_PASSWORD:-}}"
+
+          if ! command -v mysqldump >/dev/null 2>&1; then
+            echo "ERROR: mysqldump no está instalado en la instancia; no se puede respaldar la BD." >&2
+            exit 1
+          fi
+
+          # Si se usa DATABASE_URL, extraemos componentes básicos con python.
+          if [ -n "${DATABASE_URL:-}" ]; then
+            eval "$(DATABASE_URL="$DATABASE_URL" /opt/flaskapp/venv/bin/python - <<'PY'
+          import os
+          import shlex
+          from urllib.parse import urlsplit, unquote
+          u = urlsplit(os.environ['DATABASE_URL'])
+          print("DB_HOST=" + shlex.quote(unquote(u.hostname or 'localhost')))
+          print("DB_PORT=" + shlex.quote(str(u.port or 3306)))
+          print("DB_NAME=" + shlex.quote((u.path or '/parklink').lstrip('/')))
+          print("DB_USER=" + shlex.quote(unquote(u.username or 'root')))
+          print("DB_PASS=" + shlex.quote(unquote(u.password or '')))
+          PY
+          )"
+          fi
+
+          export MYSQL_PWD="$DB_PASS"
+          mysqldump --single-transaction --quick --lock-tables=false \
+            -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME" | gzip > "$BACKUP_FILE"
+          unset MYSQL_PWD
+
+          echo "Backup local creado: $BACKUP_FILE" >&2
+          ls -lh "$BACKUP_FILE" >&2
+
+          if [ -n "${BACKUP_S3_BUCKET:-}" ] && command -v aws >/dev/null 2>&1; then
+            S3_URI="s3://${BACKUP_S3_BUCKET}/parklink-db/$(basename "$BACKUP_FILE")"
+            aws s3 cp "$BACKUP_FILE" "$S3_URI" >&2
+            echo "Backup subido a ${S3_URI}" >&2
+          else
+            echo "Subida a S3 omitida (BACKUP_S3_BUCKET vacío o aws CLI no disponible)." >&2
+          fi
+
+          echo "$BACKUP_FILE"
+          REMOTE
+          )
+          echo "backup_file=${BACKUP_FILE}" >> "$GITHUB_OUTPUT"
+          echo "Backup: ${BACKUP_FILE}"
+
+      - name: "4 · Migrar (flask db upgrade)"
+        id: migrate
+        if: steps.check.outputs.should_migrate == 'true'
+        shell: bash
+        run: |
+          # shellcheck disable=SC2086
+          set -euo pipefail
+          ssh_parklink "$SSH_TARGET" \
+            "TARGET_REVISION=$(printf %q "$TARGET_REVISION") bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd /opt/flaskapp/app
+          set -a
+          # shellcheck disable=SC1091
+          source /opt/flaskapp/.env
+          set +a
+          export FLASK_APP="${FLASK_APP:-wsgi.py}"
+          /opt/flaskapp/venv/bin/flask db upgrade "${TARGET_REVISION}"
+          echo "=== Revisión tras upgrade ==="
+          /opt/flaskapp/venv/bin/flask db current
+          REMOTE
+
+      - name: "5 · Arrancar app y health check"
+        id: health
+        if: steps.check.outputs.should_migrate == 'true'
+        shell: bash
+        run: |
+          # shellcheck disable=SC2086
+          set -euo pipefail
+          ssh_parklink "$SSH_TARGET" "bash -s" <<'REMOTE'
+          set -euo pipefail
+          sudo -n /usr/bin/systemctl start flaskapp
+
+          echo "Esperando health check en http://localhost/health ..."
+          ok=0
+          for i in $(seq 1 20); do
+            if curl -fsS http://localhost/health >/tmp/parklink_health.json; then
+              echo "Health check OK (intento ${i})"
+              cat /tmp/parklink_health.json
+              ok=1
+              break
+            fi
+            echo "Intento ${i}/20 fallido, reintentando en 3s..."
+            sleep 3
+          done
+
+          if [ "$ok" -ne 1 ]; then
+            echo "Health check falló tras reintentos."
+            sudo -n /usr/bin/systemctl status flaskapp --no-pager || true
+            exit 1
+          fi
+          REMOTE
+
+      - name: "6 · ROLLBACK: restaurar backup"
+        if: always() && steps.check.outputs.should_migrate == 'true' && steps.backup.outputs.backup_file != '' && (steps.migrate.outcome == 'failure' || steps.health.outcome == 'failure')
+        shell: bash
+        env:
+          BACKUP_FILE: ${{ steps.backup.outputs.backup_file }}
+        run: |
+          # shellcheck disable=SC2086
+          set -euo pipefail
+          echo "Iniciando rollback restaurando ${BACKUP_FILE} ..."
+          ssh_parklink "$SSH_TARGET" \
+            "BACKUP_FILE=$(printf %q "${BACKUP_FILE}") bash -s" <<'REMOTE'
+          set -euo pipefail
+          if [ ! -f /opt/flaskapp/.env ]; then
+            echo "ERROR: no existe /opt/flaskapp/.env"
+            exit 1
+          fi
+          set -a
+          # shellcheck disable=SC1091
+          source /opt/flaskapp/.env
+          set +a
+
+          DB_HOST="${MYSQL_HOST:-localhost}"
+          DB_PORT="${MYSQL_PORT:-3306}"
+          DB_NAME="${MYSQL_DATABASE:-${DB_NAME:-parklink}}"
+          DB_USER="${MYSQL_USER:-${DB_USER:-root}}"
+          DB_PASS="${MYSQL_PASSWORD:-${DB_PASSWORD:-}}"
+
+          if ! command -v mysql >/dev/null 2>&1; then
+            echo "ERROR: mysql no está instalado en la instancia; no se puede restaurar el backup."
+            exit 1
+          fi
+
+          if [ -n "${DATABASE_URL:-}" ]; then
+            eval "$(DATABASE_URL="$DATABASE_URL" /opt/flaskapp/venv/bin/python - <<'PY'
+          import os
+          import shlex
+          from urllib.parse import urlsplit, unquote
+          u = urlsplit(os.environ['DATABASE_URL'])
+          print("DB_HOST=" + shlex.quote(unquote(u.hostname or 'localhost')))
+          print("DB_PORT=" + shlex.quote(str(u.port or 3306)))
+          print("DB_NAME=" + shlex.quote((u.path or '/parklink').lstrip('/')))
+          print("DB_USER=" + shlex.quote(unquote(u.username or 'root')))
+          print("DB_PASS=" + shlex.quote(unquote(u.password or '')))
+          PY
+          )"
+          fi
+
+          if [ ! -f "$BACKUP_FILE" ]; then
+            echo "ERROR: no se encontró el backup ${BACKUP_FILE}"
+            exit 1
+          fi
+
+          export MYSQL_PWD="$DB_PASS"
+          gunzip -c "$BACKUP_FILE" | mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" "$DB_NAME"
+          unset MYSQL_PWD
+
+          sudo -n /usr/bin/systemctl start flaskapp || true
+          echo "Rollback de base de datos ejecutado. La app fue arrancada."
+          REMOTE
+          echo "Rollback completado. El job se marcará como fallido por el paso que originó el error."
+          exit 1
+
+      - name: "7 · Modo mantenimiento OFF (asegurar app)"
+        if: always() && steps.check.outputs.should_migrate == 'true'
+        shell: bash
+        run: |
+          # shellcheck disable=SC2086
+          set -euo pipefail
+          ssh_parklink "$SSH_TARGET" "bash -s" <<'REMOTE'
+          set -euo pipefail
+          if ! sudo -n /usr/bin/systemctl is-active --quiet flaskapp; then
+            echo "flaskapp no está activo; intentando arrancar..."
+            sudo -n /usr/bin/systemctl start flaskapp
+          fi
+          sudo -n /usr/bin/systemctl is-active flaskapp
+          REMOTE
+
+      - name: "8 · Limpiar backups locales antiguos"
+        # Solo si el paso 1 llegó a ejecutarse (la conexión SSH quedó lista).
+        if: always() && steps.check.outcome != 'skipped'
+        shell: bash
+        run: |
+          # shellcheck disable=SC2086
+          set -euo pipefail
+          ssh_parklink "$SSH_TARGET" "bash -s" <<'REMOTE'
+          set -euo pipefail
+          BACKUP_DIR="/opt/flaskapp/backups"
+          mkdir -p "$BACKUP_DIR"
+          # Conserva los 10 backups más recientes y elimina los demás.
+          ls -1t "${BACKUP_DIR}"/parklink_*.sql.gz 2>/dev/null | tail -n +11 | xargs -r rm -f --
+          echo "Backups locales actuales:"
+          ls -lh "${BACKUP_DIR}" 2>/dev/null || true
+          REMOTE
+
+      - name: "9 · Notificar a Slack"
+        if: always()
+        shell: bash
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          # shellcheck disable=SC2086
+          set -euo pipefail
+          if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
+            echo "SLACK_WEBHOOK_URL no configurado; se omite notificación."
+            exit 0
+          fi
+
+          STATUS_ICON="✅"
+          if [ "${JOB_STATUS}" != "success" ]; then
+            STATUS_ICON="❌"
+          fi
+
+          TEXT="${STATUS_ICON} ParkLink migrations (${ENV_NAME}) · status=${JOB_STATUS} · dry_run=${DRY_RUN} · target=${TARGET_REVISION} · allow_contract=${ALLOW_CONTRACT} · run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          payload=$(python3 -c 'import json,sys; print(json.dumps({"text": sys.argv[1]}))' "$TEXT")
+          curl -sS -X POST -H 'Content-type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL"
+          echo

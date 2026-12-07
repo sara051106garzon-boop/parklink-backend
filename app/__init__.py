@@ -6,8 +6,8 @@ from flask_mailman import Mail
 
 from app.config.settings import Config
 from app.database.database import db, bcrypt, jwt
-from app.models.novedad import Novedad
-from app.models.reserva import Reserva
+# Importa todos los modelos para que Alembic/Flask-Migrate los detecte.
+import app.models  # noqa: F401
 
 # Instanciamos el objeto Mail de forma global
 mail = Mail()
@@ -128,11 +128,12 @@ def create_app(config_extra=None):
     # ── 7. Ruta de salud ──────────────────────────────────────────────────────
     @app.route("/health", methods=["GET"])
     def health_check():
-        return jsonify({
-            "status": "online",
-            "project": "ParkLink",
-            "websocket": "enabled",
-            "version": "1.0.0"
-        }), 200
+        try:
+            db.session.execute(db.text("SELECT 1"))
+            db.session.commit()
+            return jsonify({"status": "ok"}), 200
+        except Exception:
+            db.session.rollback()
+            return jsonify({"status": "error"}), 500
 
     return app

@@ -4,11 +4,11 @@ description: >-
   staging/production, sin DATABASE_URL y sin conexiones a MySQL reales
   (los fixtures usan SQLite en memoria).
 
-# Acción compuesta reutilizada por:
-#   - .github/workflows/tests.yml  (pruebas en cada push / PR)
-#   - .github/workflows/deploy.yml (job "tests" que bloquea el despliegue)
-# Al vivir en un solo archivo, ambos pipelines ejecutan exactamente la misma
-# suite con el mismo entorno. Si la suite falla, el paso falla y con él el job.
+# Acción compuesta usada por:
+#   - .github/workflows/tests.yml (pruebas en cada push / PR)
+# El workflow "Deploy App" (.github/workflows/deploy.yml) está separado y no
+# ejecuta migraciones ni esta suite; su única responsabilidad es desplegar.
+# Si la suite falla, el paso falla y con él el job.
 
 inputs:
   python-version:
