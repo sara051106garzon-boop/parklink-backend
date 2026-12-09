@@ -110,7 +110,7 @@ Las versiones corresponden a `requirements.txt`, `Dockerfile` y a los workflows 
 | :--- | :--- | :--- |
 | Python 3.11 / 3.12 | Lenguaje de programación del back-end. | Es el runtime del proyecto; el `Dockerfile` fija 3.11 y la acción de pruebas usa 3.12. |
 | Flask 3.1.3 | Microframework web WSGI. | Define la aplicación, los blueprints `/api/*` y el endpoint `/health`. |
-| SQLAlchemy 2.0.51 + Flask-SQLAlchemy 3.1.1 | ORM y capa de acceso a datos. | Modela las 12 tablas del dominio y gestiona sesiones, pool y transacciones. |
+| SQLAlchemy 2.0.51 + Flask-SQLAlchemy 3.1.1 | ORM y capa de acceso a datos. | Modela las 12 tablas del dominio (más una tabla de prueba para el pipeline de migraciones) y gestiona sesiones, pool y transacciones. |
 | Flask-Migrate 4.1.0 + Alembic 1.18.4 | Versionado del esquema de base de datos. | Permite aplicar migraciones reproducibles (`flask db upgrade`) y revertirlas. |
 | Flask-JWT-Extended 4.7.4 | Autenticación basada en JSON Web Tokens. | Emite tokens de 8 horas con claims de correo y rol, y protege las rutas. |
 | Flask-Bcrypt 1.0.1 + bcrypt 5.0.0 | Hash de contraseñas con bcrypt (`$2b$...`). | Evita almacenar contraseñas en texto plano y aplica el límite de 72 bytes de bcrypt. |
@@ -505,6 +505,7 @@ Cadena de migraciones del repositorio:
 1. `802ed3753fc4` — migración inicial limpia (12 tablas, índices y llaves foráneas).
 2. `b41f7c9a2e13` — agrega `reservas.celda_id` con llave foránea a `celdas`.
 3. `c3d8e5f7a9b1` — agrega campos visuales a `celdas` (`planta`, `estado`, `placa`, `usuario`, `marca`, `modelo`, `color_hex`, `hora_ingreso`).
+4. `e15b662e9a82` — crea la tabla aditiva `pruebas_migracion`, usada únicamente para validar de punta a punta el pipeline de migraciones; es inocua para la aplicación.
 
 Verificar privilegios del usuario de base de datos:
 
