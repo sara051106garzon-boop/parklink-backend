@@ -10,3 +10,4 @@ from .log_auditoria import LogAuditoria
 from .alertas import Alerta
 from .configuracion import Configuracion
 from .novedad_vigilante import NovedadVigilante
+from .prueba_migracion import PruebaMigracion
