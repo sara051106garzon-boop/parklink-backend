@@ -116,11 +116,12 @@ jobs:
           echo "ALLOW_CONTRACT=${ALLOW_CONTRACT}"
 
           echo "=== Revisión actual ==="
-          CURRENT="$($FLASK_BIN db current 2>&1 || true)"
+          # Solo revisiones: se descartan las líneas INFO [...] de Alembic.
+          CURRENT="$($FLASK_BIN db current 2>&1 | grep -E '^[0-9a-f]{6,}' || true)"
           echo "$CURRENT"
 
           echo "=== Heads ==="
-          HEADS="$($FLASK_BIN db heads 2>&1 || true)"
+          HEADS="$($FLASK_BIN db heads 2>&1 | grep -E '^[0-9a-f]{6,}' || true)"
           echo "$HEADS"
 
           echo "=== SQL pendiente (upgrade --sql ${TARGET_REVISION}) ==="
@@ -356,11 +357,12 @@ jobs:
           echo "ALLOW_CONTRACT=${ALLOW_CONTRACT}"
 
           echo "=== Revisión actual ==="
-          CURRENT="$($FLASK_BIN db current 2>&1 || true)"
+          # Solo revisiones: se descartan las líneas INFO [...] de Alembic.
+          CURRENT="$($FLASK_BIN db current 2>&1 | grep -E '^[0-9a-f]{6,}' || true)"
           echo "$CURRENT"
 
           echo "=== Heads ==="
-          HEADS="$($FLASK_BIN db heads 2>&1 || true)"
+          HEADS="$($FLASK_BIN db heads 2>&1 | grep -E '^[0-9a-f]{6,}' || true)"
           echo "$HEADS"
 
           echo "=== SQL pendiente (upgrade --sql ${TARGET_REVISION}) ==="
@@ -722,11 +724,12 @@ jobs:
           echo "ALLOW_CONTRACT=${ALLOW_CONTRACT}"
 
           echo "=== Revisión actual ==="
-          CURRENT="$($FLASK_BIN db current 2>&1 || true)"
+          # Solo revisiones: se descartan las líneas INFO [...] de Alembic.
+          CURRENT="$($FLASK_BIN db current 2>&1 | grep -E '^[0-9a-f]{6,}' || true)"
           echo "$CURRENT"
 
           echo "=== Heads ==="
-          HEADS="$($FLASK_BIN db heads 2>&1 || true)"
+          HEADS="$($FLASK_BIN db heads 2>&1 | grep -E '^[0-9a-f]{6,}' || true)"
           echo "$HEADS"
 
           echo "=== SQL pendiente (upgrade --sql ${TARGET_REVISION}) ==="
